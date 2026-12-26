@@ -1024,7 +1024,7 @@ async function runNativeUpgrade(targetIds, ctx) {
 
   await runNativeInstall(list, ctx);
 
-  // Restore original auto_installed & pinned flags
+  // Restore original auto_installed, pinned & disabled flags
   const regAfter = readOrbitRegistry(ctx.kspPath);
   for (const [id, meta] of savedMeta.entries()) {
     if (regAfter.installed_modules[id]) {
@@ -1033,6 +1033,12 @@ async function runNativeUpgrade(targetIds, ctx) {
     }
   }
   writeOrbitRegistry(ctx.kspPath, regAfter);
+
+  for (const [id, meta] of savedMeta.entries()) {
+    if (meta.disabled) {
+      try { toggleModEnabled(id, false, ctx.kspPath); } catch {}
+    }
+  }
 }
 
 // ---------- Quick Enable / Disable & Version Pinning ----------

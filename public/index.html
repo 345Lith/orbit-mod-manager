@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Orbit — KSP Mod Manager</title>
   <link rel="stylesheet" href="/styles.css" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d101b'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%2338bdf8'/%3E%3Cellipse cx='16' cy='16' rx='12' ry='5.5' transform='rotate(-28 16 16)' fill='none' stroke='%2393a8ff' stroke-width='2'/%3E%3Ccircle cx='25.5' cy='11' r='2.2' fill='%23fbbf24'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/png" href="/assets/orbit-icon.png" />
 </head>
 <body>
   <div class="window-frame" id="window-frame">
@@ -21,8 +21,8 @@
           <div class="profile-menu hidden" id="top-profile-menu"></div>
         </div>
         <button class="cmd-trigger-pill" id="btn-cmd-palette" title="Open Command Palette (Ctrl+K)">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-          <span>Quick Search &amp; Actions...</span>
+          <span class="cmd-trigger-icon">⌘</span>
+          <span>Commands</span>
           <kbd>Ctrl K</kbd>
         </button>
       </div>
@@ -48,6 +48,19 @@
           <span>Launch modded</span>
           <span class="launch-count" id="launch-mod-count">0 mods</span>
         </button>
+
+        <div class="win-controls hidden" id="win-controls">
+          <span class="win-divider"></span>
+          <button class="win-btn" id="win-minimize" title="Minimize" aria-label="Minimize">
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>
+          </button>
+          <button class="win-btn" id="win-maximize" title="Maximize" aria-label="Maximize">
+            <svg id="win-max-icon" viewBox="0 0 12 12" width="10.5" height="10.5" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1.2"/></svg>
+          </button>
+          <button class="win-btn win-close" id="win-close" title="Close" aria-label="Close">
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -57,11 +70,7 @@
       <aside class="sidebar" id="sidebar">
         <div class="brand">
           <div class="brand-icon">
-            <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
-              <circle cx="16" cy="16" r="5" fill="#7dd3fc"/>
-              <ellipse cx="16" cy="16" rx="12" ry="5.5" transform="rotate(-28 16 16)" stroke="#a5b4fc" stroke-width="2"/>
-              <circle cx="25.5" cy="11" r="2.2" fill="#fbbf24"/>
-            </svg>
+            <img src="/assets/orbit-icon.png" alt="Orbit" class="brand-logo-img" draggable="false" />
           </div>
           <div class="brand-text">
             <div class="brand-title">Orbit</div>
@@ -111,6 +120,10 @@
 
         <nav class="nav-group">
           <div class="nav-label">Tools</div>
+          <button class="nav-item" data-view="guides" title="KSP &amp; Orbit Guides">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+            <span class="nav-text">Guides</span>
+          </button>
           <button class="nav-item" data-view="doctor" title="Crash &amp; Freeze Doctor">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
             <span class="nav-text">Crash Doctor</span>
@@ -135,7 +148,7 @@
         <header class="topbar hidden" id="main-topbar">
           <div class="search-wrap">
             <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-            <input type="text" id="search-input" placeholder="Search mods by name, author, or tag..." autocomplete="off" />
+            <input type="text" id="search-input" placeholder="Search mods, authors, or tags..." autocomplete="off" />
             <kbd class="kbd">/</kbd>
             <button class="clear-btn hidden" id="search-clear" title="Clear search">×</button>
           </div>
@@ -265,7 +278,7 @@
 
               <div class="mc-panel">
                 <div class="mc-section-head">
-                  <h2>Mission Telemetry</h2>
+                  <h2>System Overview</h2>
                   <button class="link-btn" id="mc-open-settings">Settings →</button>
                 </div>
                 <div class="mc-telemetry-grid" id="mc-telemetry-grid">

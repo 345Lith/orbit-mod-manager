@@ -257,13 +257,15 @@ function analyzeKspCrash(kspPath, modsList, modsById, hardware) {
     }
   }
   if (missingDeps.length) {
+    const missingDepIds = [...new Set(missingDeps.map(x => x.dep).filter(d => modsById.has(d)))];
     issues.push({
       id: 'missing-deps',
       severity: 'critical',
       title: `${missingDeps.length} Missing Mod Dependenc${missingDeps.length === 1 ? 'y' : 'ies'}`,
       detail: missingDeps.slice(0, 6).map(x => `${x.mod} requires ${x.dep}`).join(' · '),
-      fixId: null,
-      fixLabel: null,
+      fixId: missingDepIds.length ? 'install-missing-deps' : null,
+      fixLabel: missingDepIds.length ? `Install ${missingDepIds.join(', ')}` : null,
+      missingDepIds,
     });
   }
 
@@ -305,15 +307,16 @@ function analyzeKspCrash(kspPath, modsList, modsById, hardware) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (/^\[(ERR|EXC)\s/i.test(line) || /NullReferenceException|ReflectionTypeLoadException|TypeLoadException|MissingMethodException|FileNotFoundException/i.test(line)) {
-      if (recentErrors.length < 80) recentErrors.push(line.slice(0, 260));
-      // Try to attribute the exception to a mod/namespace from this or next line
+      if (recentErrors.length < 80) recentErrors.push(line.slice(0, 320));
+      // Attribute the exception to a mod/namespace from [ModName]:, [ModName][Error], or stack frames
       const ctx = `${line} ${lines[i + 1] || ''} ${lines[i + 2] || ''}`;
-      const modTag = ctx.match(/\[([A-Za-z0-9_.-]{3,32})\]:/) || ctx.match(/at\s+([A-Za-z0-9_]+)\.[A-Za-z0-9_.]+\s*\(/);
-      if (modTag) {
-        const src = modTag[1];
-        if (!['UnityEngine', 'System', 'ERR', 'EXC', 'WRN', 'LOG', 'KSP'].includes(src)) {
-          excCounts.set(src, (excCounts.get(src) || 0) + 1);
-        }
+      const stripped = line.replace(/^\[(ERR|EXC|WRN|LOG)\s+[^\]]+\]\s*/i, '');
+      const bracketTag = stripped.match(/^\[([A-Za-z0-9_.-]{3,32})\](?:\s*:|\[|\s)/);
+      const colonTag = !bracketTag ? ctx.match(/\[([A-Za-z0-9_.-]{3,32})\]:/) : null;
+      const stackTag = (!bracketTag && !colonTag) ? ctx.match(/at\s+([A-Za-z0-9_]+)\.[A-Za-z0-9_.]+\s*\(/) : null;
+      const src = (bracketTag || colonTag || stackTag)?.[1] || null;
+      if (src && !['UnityEngine', 'System', 'ERR', 'EXC', 'WRN', 'LOG', 'KSP', 'Error', 'Warning', 'Exception'].includes(src)) {
+        excCounts.set(src, (excCounts.get(src) || 0) + 1);
       }
     }
   }

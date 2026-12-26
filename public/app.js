@@ -31,6 +31,8 @@ const uiState = {
   detectedVisuals: null,
   modpackFilter: 'all',
   modpacksRepo: '345Lith/orbit-mod-manager',
+  activeGuideId: 'reaching-orbit',
+  guideWebMode: false,
 };
 
 const $ = id => document.getElementById(id);
@@ -130,7 +132,7 @@ function switchView(view, opts = {}) {
 
   const isDash = view === 'dashboard';
   const isModList = view === 'installed' || view === 'browse';
-  const hideTopbar = isDash || view === 'settings' || view === 'doctor';
+  const hideTopbar = isDash || view === 'settings' || view === 'doctor' || view === 'guides';
   $('dashboard-view').classList.toggle('hidden', !isDash);
   $('list-view-wrap').classList.toggle('hidden', isDash);
   $('main-topbar').classList.toggle('hidden', hideTopbar);
@@ -311,6 +313,7 @@ async function fetchMods() {
   if (uiState.view === 'profiles') return fetchProfiles();
   if (uiState.view === 'modpacks') return fetchModpacksView(false);
   if (uiState.view === 'files') return fetchFiles(uiState.filePath);
+  if (uiState.view === 'guides') return renderGuidesView();
   if (uiState.view === 'doctor') return fetchCrashDoctorView();
   if (uiState.view === 'settings') return fetchSettingsView();
   if (uiState.view === 'dashboard') return loadDashboard();
@@ -353,6 +356,7 @@ function updateHeaderBar() {
     profiles: 'Modpack Profiles',
     modpacks: 'Modpacks Hub',
     files: 'GameData Explorer',
+    guides: 'KSP & Orbit Guides',
     doctor: 'Crash & Freeze Doctor',
     settings: 'Launcher Settings',
   };
@@ -363,22 +367,25 @@ function updateHeaderBar() {
       ? `${uiState.total} verified modpack${uiState.total === 1 ? '' : 's'}`
       : uiState.view === 'files'
         ? `${uiState.total} item${uiState.total === 1 ? '' : 's'}`
-        : uiState.view === 'doctor'
-          ? 'Automatic KSP log, GPU & shader diagnostics'
-          : uiState.view === 'settings'
-            ? 'Performance, saves, launch flags & theme preferences'
-            : `${uiState.total.toLocaleString()} mod${uiState.total === 1 ? '' : 's'}`;
+        : uiState.view === 'guides'
+          ? 'Flight tutorials, Delta-V cheat sheet & live web tools'
+          : uiState.view === 'doctor'
+            ? 'Automatic KSP log, GPU & shader diagnostics'
+            : uiState.view === 'settings'
+              ? 'Performance, saves, launch flags & theme preferences'
+              : `${uiState.total.toLocaleString()} mod${uiState.total === 1 ? '' : 's'}`;
 
   const isProfiles = uiState.view === 'profiles';
   const isModpacks = uiState.view === 'modpacks';
   const isFiles = uiState.view === 'files';
+  const isGuides = uiState.view === 'guides';
   const isDoctor = uiState.view === 'doctor';
   const isSettings = uiState.view === 'settings';
   const isModList = uiState.view === 'installed' || uiState.view === 'browse';
   $('toggle-compat-wrap').style.display = uiState.view === 'browse' ? 'inline-flex' : 'none';
   $('toggle-auto-wrap').style.display = uiState.view === 'installed' ? 'inline-flex' : 'none';
-  $('sort-dropdown').style.display = (isProfiles || isModpacks || isFiles || isDoctor || isSettings) ? 'none' : '';
-  document.querySelector('.segmented').style.display = (isProfiles || isModpacks || isFiles || isDoctor || isSettings) ? 'none' : 'inline-flex';
+  $('sort-dropdown').style.display = (isProfiles || isModpacks || isFiles || isGuides || isDoctor || isSettings) ? 'none' : '';
+  document.querySelector('.segmented').style.display = (isProfiles || isModpacks || isFiles || isGuides || isDoctor || isSettings) ? 'none' : 'inline-flex';
   $('btn-bulk-mode').classList.toggle('hidden', !isModList);
   $('btn-bulk-mode').textContent = uiState.bulkMode ? '✕ Exit Select Mode' : '☑ Select Multiple';
   $('btn-rescan-doctor').classList.toggle('hidden', !isDoctor);
@@ -511,7 +518,7 @@ function renderMods(items) {
           <div class="card-head">
             <div class="card-title-block">
               <div class="card-title" title="${esc(m.name)}">${esc(m.name)}</div>
-              <div class="card-author">by ${esc(m.author)}</div>
+              <div class="card-author" title="by ${esc(m.author)} · ${esc(m.installed ? m.installedVersion : m.version)}">by ${esc(m.author)} · ${esc(m.installed ? m.installedVersion : m.version)}</div>
             </div>
           </div>
           <p class="card-abstract">${esc(m.abstract || 'No summary available.')}</p>
@@ -522,7 +529,6 @@ function renderMods(items) {
             <div class="card-stats">
               <span title="Downloads">↓ ${fmtNum(m.downloads)}</span>
               <span title="Size">${fmtBytes(m.installSize || m.downloadSize)}</span>
-              <span title="Version">${esc(m.installed ? m.installedVersion : m.version)}</span>
             </div>
             <div class="card-actions">
               ${queueBtn}
@@ -704,7 +710,10 @@ async function openModDetail(id) {
     <div class="detail-quick-row">
       <button class="btn secondary sm" id="detail-toggle-enable">${m.disabled ? '▶ Enable Mod' : '⏸ Disable Mod'}</button>
       <button class="btn secondary sm" id="detail-toggle-pin">${m.pinned ? '🔓 Unpin Version' : '🔒 Pin Version'}</button>
-      ${m.modFolder ? `<button class="btn secondary sm" id="detail-open-gd">📁 Browse Folder</button>` : ''}
+      ${m.modFolder
+        ? `<button class="btn secondary sm" id="detail-open-gd" ${m.disabled ? 'disabled title="Re-enable this mod to browse its GameData folder"' : ''}>📁 Browse Folder</button>`
+        : ''
+      }
     </div>
   ` : '';
 
@@ -976,7 +985,7 @@ function renderProfiles(profiles) {
   container.innerHTML = profiles.map((p, idx) => {
     const diff = p.diff || {};
     const isActive = Boolean(diff.isExactMatch);
-    const previewMods = (p.allMods || []).filter(m => !m.autoInstalled).slice(0, 8);
+    const previewMods = (p.allMods || []).filter(m => !m.autoInstalled).slice(0, 5);
     const extraCount = Math.max(0, (p.explicitCount || (p.mods || []).length) - previewMods.length);
     let diffText = 'Matches your currently installed mods';
     if (!isActive) {
@@ -1003,21 +1012,23 @@ function renderProfiles(profiles) {
         </div>
         <div class="profile-mods-preview">
           ${previewMods.length
-            ? previewMods.map(m => `<span class="mini-tag">${esc(m.name)}</span>`).join('') + (extraCount ? `<span class="mini-tag">+${extraCount} more</span>` : '')
+            ? previewMods.map(m => `<span class="mini-tag">${esc(m.name)}</span>`).join('') + (extraCount ? `<span class="mini-tag" style="color:var(--accent);">+${extraCount} more</span>` : '')
             : `<span class="mini-tag">Vanilla Stock KSP</span>`
           }
         </div>
         <div class="profile-diff">${esc(diffText)}</div>
-        <div class="profile-actions">
+        <div class="profile-actions-stack">
           ${isActive
-            ? `<button class="btn secondary sm" disabled>✓ Currently Active</button>`
-            : `<button class="btn primary sm" data-prof-switch="${esc(p.id)}" ${uiState.busy ? 'disabled' : ''}>Switch to Profile</button>`
+            ? `<button class="btn secondary full sm" disabled>✓ Currently Active</button>`
+            : `<button class="btn primary full sm" data-prof-switch="${esc(p.id)}" ${uiState.busy ? 'disabled' : ''}>Switch to Profile</button>`
           }
-          <button class="btn secondary sm" data-prof-share="${esc(p.id)}" title="Generate 1-click Discord share code (ORBIT1:...)">⚡ Share Code</button>
-          <button class="btn secondary sm" data-prof-edit="${esc(p.id)}" title="Rename profile or edit description and color">Rename</button>
-          <button class="btn secondary sm" data-prof-update="${esc(p.id)}" title="Overwrite this profile with your currently installed mods">Update</button>
-          <a class="btn ghost sm" href="/api/profiles/${encodeURIComponent(p.id)}/export" download="${esc(p.id)}.ckan">Export</a>
-          <button class="btn danger sm" style="margin-left:auto" data-prof-delete="${esc(p.id)}">Delete</button>
+          <div class="profile-actions-row">
+            <button class="btn secondary sm" data-prof-share="${esc(p.id)}" title="Generate 1-click Discord share code (ORBIT1:...)">⚡ Share</button>
+            <button class="btn secondary sm" data-prof-edit="${esc(p.id)}" title="Rename profile or edit description and color">Rename</button>
+            <button class="btn secondary sm" data-prof-update="${esc(p.id)}" title="Overwrite this profile with your currently installed mods">Update</button>
+            <a class="btn secondary sm" href="/api/profiles/${encodeURIComponent(p.id)}/export" download="${esc(p.id)}.ckan">Export</a>
+            <button class="btn danger sm" style="margin-left:auto" data-prof-delete="${esc(p.id)}">Delete</button>
+          </div>
         </div>
       </article>
     `;
@@ -1363,8 +1374,8 @@ function renderModpacksView() {
             <span>${fmtBytes(p.totalSize)}</span>
           </div>
           <div class="profile-mods-preview">
-            ${p.modPreviews.slice(0, 8).map(m => `<button class="mini-tag" style="cursor:pointer" data-mp-mod="${esc(m.id)}">${esc(m.name)}</button>`).join('')}
-            ${p.modPreviews.length > 8 ? `<span class="mini-tag">+${p.modPreviews.length - 8} more</span>` : ''}
+            ${p.modPreviews.slice(0, 5).map(m => `<button class="mini-tag" style="cursor:pointer" data-mp-mod="${esc(m.id)}">${esc(m.name)}</button>`).join('')}
+            ${p.modPreviews.length > 5 ? `<span class="mini-tag" style="color:var(--accent);">+${p.modPreviews.length - 5} more</span>` : ''}
           </div>
           <div class="profile-actions">
             <button class="btn primary sm" data-mp-install="${esc(p.id)}" ${uiState.busy ? 'disabled' : ''}>Install Modpack</button>
@@ -1622,93 +1633,87 @@ async function fetchSettingsView() {
       </div>
     </section>
 
-    <section class="settings-card">
-      <h2>Download Speed</h2>
-      <p class="settings-sub">Download multiple mods at the same time instead of one by one. If a download drops, Orbit automatically tries again.</p>
-      <div class="setting-row">
-        <div>
-          <div class="setting-row-title">Mods Downloaded at Once</div>
-          <div class="setting-row-desc">Higher numbers finish big modpacks much faster (3 at once is recommended).</div>
+    <div class="settings-row-2col">
+      <section class="settings-card">
+        <h2>Download Speed</h2>
+        <p class="settings-sub">Download multiple mods at once with automatic retries if a download drops.</p>
+        <div class="setting-row" style="margin-top:auto;">
+          <div>
+            <div class="setting-row-title">Mods Downloaded at Once</div>
+            <div class="setting-row-desc">3x is recommended for fast modpack installs.</div>
+          </div>
+          <div class="concurrency-pills" id="concurrency-pills">
+            ${[1, 2, 3, 4].map(n => `<button type="button" class="concurrency-pill ${concurrency === n ? 'active' : ''}" data-conc="${n}">${n}x</button>`).join('')}
+          </div>
         </div>
-        <div class="concurrency-pills" id="concurrency-pills">
-          ${[1, 2, 3, 4].map(n => `<button type="button" class="concurrency-pill ${concurrency === n ? 'active' : ''}" data-conc="${n}">${n}x</button>`).join('')}
-        </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="settings-card">
-      <h2>Protect Your Saved Games</h2>
-      <p class="settings-sub">Keeps your KSP careers and rockets safe when you switch between modded and unmodded setups.</p>
-      <div class="setting-row">
-        <div>
-          <div class="setting-row-title">Auto-Backup Before Switching Profiles</div>
-          <div class="setting-row-desc">Automatically saves a copy of your KSP saves before changing modpacks, so you can restore them anytime (keeps your latest 12 backups).</div>
+      <section class="settings-card">
+        <h2>Orbit App Updates</h2>
+        <p class="settings-sub">Check GitHub Releases for newer versions of Orbit and update in one click.</p>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:auto;">
+          <div class="meta-val" id="settings-app-ver">Installed: ${esc($('app-version-label').textContent)}</div>
+          <button class="btn primary sm" id="btn-check-app-update">Check for Orbit Updates</button>
         </div>
-        <button type="button" class="switch-btn ${autoBackupSaves ? 'on' : ''}" id="sw-auto-backup" aria-label="Toggle auto-backup saves"></button>
-      </div>
-      <div class="setting-row">
-        <div>
-          <div class="setting-row-title">Separate Saves for Each Profile</div>
-          <div class="setting-row-desc">Gives every modpack profile its own saves folder, so switching to Vanilla won't let you accidentally load a modded save and lose your modded ships.</div>
-        </div>
-        <button type="button" class="switch-btn ${isolateSaves ? 'on' : ''}" id="sw-isolate-saves" aria-label="Toggle per-profile save isolation"></button>
-      </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-        <div style="font-size:12.5px;color:var(--text-muted);font-family:var(--mono);">
-          ${savesData.saves.length} KSP save${savesData.saves.length === 1 ? '' : 's'} found · ${savesData.backups.length} backup${savesData.backups.length === 1 ? '' : 's'} stored
-        </div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn secondary sm" id="btn-settings-backup-now">🛡 Backup Saves Now</button>
-          <button class="btn secondary sm" id="btn-settings-manage-backups">Restore / Manage Backups</button>
-        </div>
-      </div>
-    </section>
+      </section>
+    </div>
 
-    <section class="settings-card">
-      <h2>KSP Launch Options</h2>
-      <p class="settings-sub">Extra options passed to Kerbal Space Program when you click Launch.</p>
-      <div class="setting-row">
-        <div>
-          <div class="setting-row-title">Borderless Windowed Mode (<code>-popupwindow</code>)</div>
-          <div class="setting-row-desc">Lets you Alt-Tab out of KSP instantly without your screen flashing black.</div>
+    <div class="settings-row-2col">
+      <section class="settings-card">
+        <h2>Protect Your Saved Games</h2>
+        <p class="settings-sub">Keeps your KSP careers and rockets safe when switching profiles.</p>
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Auto-Backup Before Switching</div>
+            <div class="setting-row-desc">Automatically copies your saves before changing modpacks (keeps latest 12).</div>
+          </div>
+          <button type="button" class="switch-btn ${autoBackupSaves ? 'on' : ''}" id="sw-auto-backup" aria-label="Toggle auto-backup saves"></button>
         </div>
-        <button type="button" class="switch-btn ${launchArgs.borderless ? 'on' : ''}" id="sw-borderless" aria-label="Toggle borderless fullscreen"></button>
-      </div>
-      <div class="setting-row">
-        <div>
-          <div class="setting-row-title">Use DirectX 11 Graphics (<code>-force-d3d11</code>)</div>
-          <div class="setting-row-desc">Keeps visual mods like Deferred and Parallax running stably on Windows.</div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Separate Saves for Each Profile</div>
+            <div class="setting-row-desc">Each profile gets its own saves folder so modded rockets can't get wiped in Vanilla.</div>
+          </div>
+          <button type="button" class="switch-btn ${isolateSaves ? 'on' : ''}" id="sw-isolate-saves" aria-label="Toggle per-profile save isolation"></button>
         </div>
-        <button type="button" class="switch-btn ${launchArgs.forceD3d11 ? 'on' : ''}" id="sw-d3d11" aria-label="Toggle force DirectX 11"></button>
-      </div>
-      <div class="form-field">
-        <label for="settings-custom-args">Extra Launch Flags (optional)</label>
-        <div style="display:flex;gap:8px;">
-          <input class="form-input" id="settings-custom-args" type="text" value="${esc(launchArgs.customArgs || '')}" placeholder="e.g. -single-instance" style="font-family:var(--mono);font-size:12.5px;" />
-          <button class="btn primary" id="btn-save-launch-args">Save</button>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:auto;">
+          <div style="font-size:12px;color:var(--text-muted);font-family:var(--mono);">
+            ${savesData.saves.length} save${savesData.saves.length === 1 ? '' : 's'} · ${savesData.backups.length} backup${savesData.backups.length === 1 ? '' : 's'}
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn secondary sm" id="btn-settings-backup-now">🛡 Backup Now</button>
+            <button class="btn secondary sm" id="btn-settings-manage-backups">Restore / Manage</button>
+          </div>
         </div>
-      </div>
-      <div class="full-path-pill" id="launch-preview">Launch command: ${esc(buildLaunchPreview())}</div>
-    </section>
+      </section>
 
-    <section class="settings-card">
-      <h2>Orbit App Updates</h2>
-      <p class="settings-sub">Check GitHub Releases for newer versions of Orbit and update in one click.</p>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-        <div class="meta-val" id="settings-app-ver">Installed: ${esc($('app-version-label').textContent)}</div>
-        <button class="btn primary sm" id="btn-check-app-update">Check for Orbit Updates</button>
-      </div>
-    </section>
-
-    <section class="settings-card">
-      <h2>KSP Installation Folder</h2>
-      <p class="settings-sub">Orbit auto-detects Steam &amp; GOG installs, or you can enter a custom Kerbal Space Program path.</p>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <input class="form-input" id="settings-ksp-path" type="text" value="${esc(s.kspPath || '')}" style="flex:1;min-width:260px;font-family:var(--mono);font-size:12.5px;" />
-        <button class="btn secondary" id="btn-autodetect-ksp">Auto-Detect</button>
-        <button class="btn primary" id="btn-save-ksp-path">Save Path</button>
-      </div>
-    </section>
+      <section class="settings-card">
+        <h2>KSP Launch Options</h2>
+        <p class="settings-sub">Extra options passed to Kerbal Space Program on Launch.</p>
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Borderless Windowed (<code>-popupwindow</code>)</div>
+            <div class="setting-row-desc">Instant Alt-Tabbing without your screen flashing black.</div>
+          </div>
+          <button type="button" class="switch-btn ${launchArgs.borderless ? 'on' : ''}" id="sw-borderless" aria-label="Toggle borderless fullscreen"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Use DirectX 11 (<code>-force-d3d11</code>)</div>
+            <div class="setting-row-desc">Keeps visual mods like Deferred and Parallax stable on Windows.</div>
+          </div>
+          <button type="button" class="switch-btn ${launchArgs.forceD3d11 ? 'on' : ''}" id="sw-d3d11" aria-label="Toggle force DirectX 11"></button>
+        </div>
+        <div class="form-field">
+          <label for="settings-custom-args">Extra Launch Flags (optional)</label>
+          <div style="display:flex;gap:8px;">
+            <input class="form-input" id="settings-custom-args" type="text" value="${esc(launchArgs.customArgs || '')}" placeholder="e.g. -single-instance" style="font-family:var(--mono);font-size:12.5px;" />
+            <button class="btn primary sm" id="btn-save-launch-args">Save</button>
+          </div>
+        </div>
+        <div class="full-path-pill" id="launch-preview">Launch command: ${esc(buildLaunchPreview())}</div>
+      </section>
+    </div>
 
     <section class="settings-card">
       <h2>Profile Switching Mode</h2>
@@ -1734,27 +1739,39 @@ async function fetchSettingsView() {
       </div>
     </section>
 
-    <section class="settings-card">
-      <h2>Storage &amp; Disk Space</h2>
-      <p class="settings-sub">Monitor free space on your KSP drive and manage cached Instant Swap folders.</p>
-      <div class="storage-grid">
-        <div class="meta-box">
-          <div class="meta-label">Free Drive Space</div>
-          <div class="meta-val">${fmtBytes(s.freeBytes)}</div>
+    <div class="settings-row-2col">
+      <section class="settings-card">
+        <h2>KSP Installation Folder</h2>
+        <p class="settings-sub">Orbit auto-detects Steam &amp; GOG installs, or enter a custom path.</p>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:auto;">
+          <input class="form-input" id="settings-ksp-path" type="text" value="${esc(s.kspPath || '')}" style="flex:1;min-width:200px;font-family:var(--mono);font-size:12px;" />
+          <button class="btn secondary sm" id="btn-autodetect-ksp">Auto-Detect</button>
+          <button class="btn primary sm" id="btn-save-ksp-path">Save Path</button>
         </div>
-        <div class="meta-box">
-          <div class="meta-label">Active GameData</div>
-          <div class="meta-val">${fmtBytes(s.gameDataSize)}</div>
+      </section>
+
+      <section class="settings-card">
+        <h2>Storage &amp; Disk Space</h2>
+        <p class="settings-sub">Monitor free space on your KSP drive and manage cached profile folders.</p>
+        <div class="storage-grid">
+          <div class="meta-box">
+            <div class="meta-label">Free Space</div>
+            <div class="meta-val">${fmtBytes(s.freeBytes)}</div>
+          </div>
+          <div class="meta-box">
+            <div class="meta-label">GameData</div>
+            <div class="meta-val">${fmtBytes(s.gameDataSize)}</div>
+          </div>
+          <div class="meta-box">
+            <div class="meta-label">Profile Stash</div>
+            <div class="meta-val">${fmtBytes(s.stashBytes)} (${s.stashedProfiles.length})</div>
+          </div>
         </div>
-        <div class="meta-box">
-          <div class="meta-label">Cached Profile Stash</div>
-          <div class="meta-val">${fmtBytes(s.stashBytes)} (${s.stashedProfiles.length} cached)</div>
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:auto;">
+          <button class="btn danger sm" id="btn-clear-stash" ${s.stashBytes === 0 ? 'disabled' : ''}>Clear Cached Profile Folders</button>
         </div>
-      </div>
-      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">
-        <button class="btn danger sm" id="btn-clear-stash" ${s.stashBytes === 0 ? 'disabled' : ''}>Clear Cached Profile Folders</button>
-      </div>
-    </section>
+      </section>
+    </div>
   `;
 
   $('theme-grid').querySelectorAll('[data-theme-pick]').forEach(btn => {
@@ -2479,6 +2496,321 @@ async function cancelActiveJob() {
   } catch {}
 }
 
+// ---------- Guides View (Split Nav + Visual Guides + YouTube Videos + Reddit Infographics) ----------
+
+function ytCardHtml(videoId, title, channel) {
+  return `
+    <a class="yt-card" href="https://www.youtube.com/watch?v=${esc(videoId)}" target="_blank" rel="noreferrer">
+      <div class="yt-thumb">
+        <img src="https://i.ytimg.com/vi/${esc(videoId)}/hqdefault.jpg" alt="${esc(title)}" loading="lazy" draggable="false" />
+        <div class="yt-play-badge">▶</div>
+      </div>
+      <div class="yt-info">
+        <div class="yt-title">${esc(title)}</div>
+        <div class="yt-author">YouTube · ${esc(channel)} ↗</div>
+      </div>
+    </a>
+  `;
+}
+
+const GUIDES_CATALOG = [
+  {
+    id: 'reaching-orbit',
+    group: 'KSP Flight Guides',
+    icon: '🚀',
+    title: 'Reaching Kerbin Orbit',
+    summary: 'Master the gravity turn and get into a clean 80 km Kerbin orbit every time — zero wiki wall-of-text.',
+    videos: [
+      { id: 'tgPr4q5tj-Q', title: 'KSP 101: Construction, Piloting & Orbiting', channel: 'Scott Manley' },
+    ],
+    resources: [
+      { icon: '🗺️', label: 'Reddit Dark-Mode Delta-V & Cheat Sheet', url: 'https://www.reddit.com/r/KerbalSpaceProgram/comments/gmcd56/updated_night_deltav_map_w_transfer_windows_and/' },
+      { icon: '🎓', label: 'r/KerbalAcademy (Ask & Visual Guides)', url: 'https://www.reddit.com/r/KerbalAcademy/' },
+    ],
+    content: `
+      <div class="guide-callout"><strong>Target Rocket Stats:</strong> Pack at least <strong>3,400 m/s</strong> of Delta-V and a launchpad Thrust-to-Weight Ratio (TWR) between <strong>1.3 and 1.6</strong>.</div>
+      <h3>5-Step Gravity Turn</h3>
+      <ol class="guide-steps">
+        <li><span class="guide-step-num">1</span><div><strong>SAS On (T) &amp; Full Throttle (Z):</strong> Launch straight up until speed hits ~80–100 m/s.</div></li>
+        <li><span class="guide-step-num">2</span><div><strong>Tilt East (D key → 90° heading):</strong> Gently pitch 5–10° east, then click SAS <strong>Prograde</strong> so the rocket curves over smoothly on its own.</div></li>
+        <li><span class="guide-step-num">3</span><div><strong>Pass 45° around 10–12 km:</strong> Watch your <strong>Apoapsis (Ap)</strong> rise in Map View (M).</div></li>
+        <li><span class="guide-step-num">4</span><div><strong>Cut Engines at 80 km Ap (X key):</strong> Coast above 70 km, drop a maneuver node at Ap, and pull Prograde until Periapsis (Pe) is above 75 km.</div></li>
+        <li><span class="guide-step-num">5</span><div><strong>Circularize:</strong> Start burning halfway before Ap (e.g. 15s before Ap for a 30s burn). You're in orbit!</div></li>
+      </ol>
+    `,
+  },
+  {
+    id: 'mun-minmus',
+    group: 'KSP Flight Guides',
+    icon: '🌑',
+    title: 'Landing on the Mun & Minmus',
+    summary: 'Transfer to a moon, touch down gently without tipping over, and bring your Kerbals home.',
+    videos: [
+      { id: 'kMmiVegFTqU', title: 'How to do your FIRST MUN LANDING! (Science Mode)', channel: 'Matt Lowne' },
+      { id: 'eVPMTQfOvYQ', title: 'KSP 101: Getting To & Landing On Moons', channel: 'Scott Manley' },
+    ],
+    resources: [
+      { icon: '🗺️', label: 'Reddit Dark-Mode Delta-V Map', url: 'https://www.reddit.com/r/KerbalSpaceProgram/comments/gmcd56/updated_night_deltav_map_w_transfer_windows_and/' },
+    ],
+    content: `
+      <div class="guide-callout"><strong>Secret Tip:</strong> <strong>Minmus</strong> is actually <em>easier</em> than the Mun! Its gravity is tiny, it takes less fuel overall, and its frozen mint flats are completely flat for landing.</div>
+      <h3>Transfer, Land &amp; Return</h3>
+      <ol class="guide-steps">
+        <li><span class="guide-step-num">1</span><div><strong>Transfer Burn (~860 m/s Mun / ~930 m/s Minmus):</strong> From an 80 km Kerbin orbit, wait until the Mun rises over Kerbin's horizon ahead of your ship, then burn Prograde until you get an encounter.</div></li>
+        <li><span class="guide-step-num">2</span><div><strong>Capture (~300 m/s):</strong> Inside the Mun's gravity, burn <strong>Retrograde</strong> at Periapsis to settle into a 15–25 km orbit.</div></li>
+        <li><span class="guide-step-num">3</span><div><strong>Land Gently (~580 m/s):</strong> Switch speed to <strong>Surface</strong> mode and lock SAS to <strong>Retrograde</strong>. Kill sideways drift first, then touch down under 5 m/s.</div></li>
+        <li><span class="guide-step-num">4</span><div><strong>Fly Home (~860 m/s):</strong> Launch east into a 15 km Mun orbit, then burn out behind the Mun's orbit so your Kerbin Periapsis drops to <strong>32 km</strong> for safe heatshield reentry!</div></li>
+      </ol>
+    `,
+  },
+  {
+    id: 'docking',
+    group: 'KSP Flight Guides',
+    icon: '🛰️',
+    title: 'Orbital Rendezvous & Docking',
+    summary: 'Match orbits, pull up right next to your space station, and dock cleanly with RCS.',
+    videos: [
+      { id: 'toulv4suzNw', title: 'Apollo-Style HOW TO DOCK Walkthrough!', channel: 'Matt Lowne' },
+      { id: 'AHkY3FusJIQ', title: 'Orbital Rendezvous & Docking Tutorial', channel: 'Scott Manley' },
+    ],
+    resources: [
+      { icon: '🖼️', label: 'Reddit Legendary Illustrated Docking Infographic', url: 'https://www.reddit.com/r/KerbalSpaceProgram/comments/4d4l10/the_most_useful_infographic_ive_ever_seen_orbital/' },
+    ],
+    content: `
+      <h3>The 5 Rules of Stress-Free Docking</h3>
+      <ol class="guide-steps">
+        <li><span class="guide-step-num">1</span><div><strong>Match Tilt (0.0°):</strong> Click target in Map View → <em>Set as Target</em>. Burn Normal / Anti-Normal at AN or DN until inclination hits <strong>0.0°</strong>.</div></li>
+        <li><span class="guide-step-num">2</span><div><strong>Catch Up or Wait:</strong> Lower orbit = faster (catch up). Higher orbit = slower (let target catch you).</div></li>
+        <li><span class="guide-step-num">3</span><div><strong>Get Close (&lt; 2 km):</strong> Pull a maneuver node until the pink closest-approach arrows are under 1–2 km.</div></li>
+        <li><span class="guide-step-num">4</span><div><strong>Zero Relative Speed:</strong> Click the speed display until it says <strong>Target</strong>. At closest approach, burn <strong>Retrograde</strong> until it reads <code>0.0 m/s</code>.</div></li>
+        <li><span class="guide-step-num">5</span><div><strong>Final Dock with RCS:</strong> Right-click your port → <em>Control From Here</em>, target port → <em>Set as Target</em>. Use <strong>H/N</strong> (forward/back) and <strong>I/J/K/L</strong> (up/left/down/right) at 0.3 m/s!</div></li>
+      </ol>
+    `,
+  },
+  {
+    id: 'interplanetary',
+    group: 'KSP Flight Guides',
+    icon: '🪐',
+    title: 'Duna & Interplanetary Trips',
+    summary: 'Hit the right launch window, aerobrake in Duna’s atmosphere, and land without doing math.',
+    videos: [
+      { id: '2jutM3MMGeQ', title: 'How To LAND On DUNA In KSP — The Easy Way', channel: 'YouTube Guide' },
+      { id: 'Tew2pYY-qZY', title: 'Conquering the DUNA SYSTEM For the First Time!', channel: 'Matt Lowne' },
+      { id: 'spoQq4f5fdQ', title: 'Duna & Ike First Landing (Beginner Series)', channel: 'Marcus House' },
+    ],
+    resources: [
+      { icon: '🗺️', label: 'Reddit Dark-Mode Delta-V + Transfer Angles Map', url: 'https://www.reddit.com/r/KerbalSpaceProgram/comments/gmcd56/updated_night_deltav_map_w_transfer_windows_and/' },
+    ],
+    content: `
+      <div class="guide-callout"><strong>Never Leave Randomly:</strong> Waiting for a launch window saves 3x–5x fuel! Use the interactive <strong>Launch Window Planner</strong> right below in the left menu.</div>
+      <h3>Easy Duna Trip</h3>
+      <ol class="guide-steps">
+        <li><span class="guide-step-num">1</span><div><strong>Wait for Duna Window:</strong> Leave when Duna is ~<strong>44° ahead</strong> of Kerbin around the Sun (around Year 1, Day 236).</div></li>
+        <li><span class="guide-step-num">2</span><div><strong>Ejection Burn (~1,080 m/s):</strong> Burn from a low 80 km Kerbin orbit escaping parallel to Kerbin's travel direction.</div></li>
+        <li><span class="guide-step-num">3</span><div><strong>Mid-Course Tweak:</strong> Halfway there, make a tiny burn to set your Duna Periapsis to <strong>14–16 km</strong>.</div></li>
+        <li><span class="guide-step-num">4</span><div><strong>Parachutes + Tiny Burn:</strong> Duna's thin air slows you down a lot, so pack drogues + main chutes and tap your engine right before touchdown.</div></li>
+      </ol>
+    `,
+  },
+  {
+    id: 'delta-v-map',
+    group: 'Cheat Sheets & Tools',
+    icon: '📊',
+    title: 'Delta-V Cheat Sheet & Map',
+    summary: 'Quick fuel numbers for every major planet & moon + link to the Reddit dark-mode subway map.',
+    resources: [
+      { icon: '🗺️', label: 'Open Reddit Dark-Mode Delta-V Subway Map', url: 'https://www.reddit.com/r/KerbalSpaceProgram/comments/gmcd56/updated_night_deltav_map_w_transfer_windows_and/' },
+      { icon: '💻', label: 'Community Delta-V Map (GitHub)', url: 'https://github.com/Soulshkin/KSP_DeltaV_Map' },
+    ],
+    content: `
+      <p>Pack these Delta-V totals in the VAB (always add <strong>10–15% extra margin</strong> for safety):</p>
+      <table class="dv-table">
+        <thead>
+          <tr><th>Destination</th><th>One-Way (Land)</th><th>Round-Trip (Back Home)</th><th>Quick Tip</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Low Kerbin Orbit (80 km)</strong></td><td class="mono">3,400 m/s</td><td class="mono">3,500 m/s</td><td>~100 m/s deorbit burn</td></tr>
+          <tr><td><strong>Mun</strong></td><td class="mono">5,150 m/s</td><td class="mono">6,100 m/s</td><td>Aerobrake at Kerbin (32 km Pe)</td></tr>
+          <tr><td><strong>Minmus</strong></td><td class="mono">4,670 m/s</td><td class="mono">5,100 m/s</td><td>Easiest moon to land on!</td></tr>
+          <tr><td><strong>Duna</strong></td><td class="mono">5,500 m/s</td><td class="mono">7,500 m/s</td><td>Chutes + aerobraking save ~1,400 m/s</td></tr>
+          <tr><td><strong>Ike</strong></td><td class="mono">5,300 m/s</td><td class="mono">6,500 m/s</td><td>Great refueling stop near Duna</td></tr>
+          <tr><td><strong>Gilly (Eve Moon)</strong></td><td class="mono">5,900 m/s</td><td class="mono">6,900 m/s</td><td>Micro-gravity — tiny lander works</td></tr>
+          <tr><td><strong>Eve (Surface Return)</strong></td><td class="mono">5,000 m/s</td><td class="mono">14,500+ m/s</td><td>Final boss — 8,000 m/s just to reach orbit</td></tr>
+          <tr><td><strong>Laythe (Jool Moon)</strong></td><td class="mono">6,800 m/s</td><td class="mono">10,500 m/s</td><td>Oxygen air — jet engines work!</td></tr>
+        </tbody>
+      </table>
+      <div class="guide-callout" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <span><strong>Pro Tip:</strong> Want the visual Delta-V map inside KSP itself (no Alt-Tabbing)? Install <em>Community Delta-V Maps</em> from the Mods Store!</span>
+        <button class="btn primary sm" data-guide-search="Delta-V">Find in Mods Store →</button>
+      </div>
+    `,
+  },
+  {
+    id: 'transfer-planner',
+    group: 'Cheat Sheets & Tools',
+    icon: '🧭',
+    title: 'Launch Window Planner',
+    summary: 'Interactive interplanetary transfer calculator loaded right inside Orbit — pick origin, destination, and go.',
+    webUrl: 'https://alexmoon.github.io/ksp/',
+    webLabel: 'alexmoon.github.io/ksp',
+    defaultWeb: true,
+    content: `
+      <p>Calculate exact departure dates, ejection angles, and Delta-V plots for every planet in Kerbal Space Program.</p>
+      <div class="guide-callout">Click <strong>Live Tool</strong> above to use the planner inside Orbit, or <strong>Open in Browser ↗</strong> to pop it out.</div>
+    `,
+  },
+  {
+    id: 'visual-mods-fps',
+    group: 'Orbit & Modding Guides',
+    icon: '🌌',
+    title: 'Visual Mods & Smooth FPS Guide',
+    summary: 'Make KSP look insane without freezing or maxing out your graphics card.',
+    content: `
+      <h3>Picking the Right Visual Setup</h3>
+      <ol class="guide-steps">
+        <li><span class="guide-step-num">1</span><div><strong>1080p / 6 GB Graphics Cards (e.g. GTX 1660 Super, RTX 2060):</strong> Use <strong>Visual Overhaul (1080p Balanced)</strong> with <strong>2K textures</strong>. At 1080p, 2K clouds look identical to 4K while cutting graphics memory in half!</div></li>
+        <li><span class="guide-step-num">2</span><div><strong>Turn Off Hardware Anti-Aliasing with Deferred:</strong> Keep KSP's built-in Anti-Aliasing at <strong>Off (0)</strong> when using Deferred Rendering. Orbit's <strong>Crash Doctor</strong> detects &amp; fixes this in 1 click!</div></li>
+        <li><span class="guide-step-num">3</span><div><strong>1-Click 1080p Parallax Safe Settings:</strong> Open <strong>Settings → Graphics Card Check</strong> and click <strong>Apply 1080p Safe Settings</strong> for buttery-smooth planetary surfaces.</div></li>
+      </ol>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+        <button class="btn primary sm" data-guide-jump="modpacks">Open Modpacks Hub →</button>
+        <button class="btn secondary sm" data-guide-jump="doctor">Open Crash Doctor →</button>
+        <button class="btn secondary sm" data-guide-jump="settings">Open Graphics Card Check →</button>
+      </div>
+    `,
+  },
+  {
+    id: 'modpacks-friends',
+    group: 'Orbit & Modding Guides',
+    icon: '⚡',
+    title: 'Share Codes & Playing With Friends',
+    summary: 'Send your exact modpack + FPS settings over Discord and combine visual + gameplay packs.',
+    content: `
+      <h3>Send Your Exact Setup to Friends</h3>
+      <ol class="guide-steps">
+        <li><span class="guide-step-num">1</span><div><strong>Save a Profile:</strong> Open <strong>Profiles</strong> and click <strong>+ Save Current Setup</strong>.</div></li>
+        <li><span class="guide-step-num">2</span><div><strong>Copy Discord Share Code:</strong> Click <strong>⚡ Share</strong> on your profile card (toggle <em>Include Custom Parallax .cfg Tweaks</em> if you want them to get your FPS settings too) and hit <strong>Copy for Discord</strong>.</div></li>
+        <li><span class="guide-step-num">3</span><div><strong>Friend Imports in 1 Click:</strong> They click <strong>Profiles → ⚡ Import Share Code</strong>, paste your <code>ORBIT1:...</code> code, and hit <strong>Import &amp; Switch Now</strong>.</div></li>
+        <li><span class="guide-step-num">4</span><div><strong>Combine Visual + Gameplay Packs:</strong> Installing a gameplay/parts pack (like <em>Near Future Spaceflight</em>) while visual mods are installed automatically offers to keep all your visuals and combine them!</div></li>
+      </ol>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+        <button class="btn primary sm" data-guide-jump="profiles">Go to Profiles →</button>
+      </div>
+    `,
+  },
+];
+
+function renderGuidesView() {
+  uiState.page = 1;
+  uiState.pages = 1;
+  renderPagination();
+  updateHeaderBar();
+
+  const current = GUIDES_CATALOG.find(g => g.id === uiState.activeGuideId) || GUIDES_CATALOG[0];
+  const groups = [...new Set(GUIDES_CATALOG.map(g => g.group))];
+  const showWeb = Boolean(current.webUrl && uiState.guideWebMode);
+
+  const videosHtml = (current.videos && current.videos.length) ? `
+    <h3>Video Walkthroughs (YouTube)</h3>
+    <div class="yt-grid">
+      ${current.videos.map(v => ytCardHtml(v.id, v.title, v.channel)).join('')}
+    </div>
+  ` : '';
+
+  const resourcesHtml = (current.resources && current.resources.length) ? `
+    <h3>Community Visual Guides &amp; Infographics</h3>
+    <div class="resource-row">
+      ${current.resources.map(r => `<a class="resource-pill" href="${esc(r.url)}" target="_blank" rel="noreferrer">${r.icon} ${esc(r.label)} ↗</a>`).join('')}
+    </div>
+  ` : '';
+
+  const container = $('mod-container');
+  container.className = 'guides-layout';
+
+  container.innerHTML = `
+    <aside class="guides-nav" aria-label="Guides Navigation">
+      ${groups.map(grp => `
+        <div class="guides-nav-group">
+          <div class="guides-nav-heading">${esc(grp)}</div>
+          ${GUIDES_CATALOG.filter(g => g.group === grp).map(g => `
+            <button type="button" class="guide-nav-item ${g.id === current.id ? 'active' : ''}" data-guide-id="${esc(g.id)}">
+              <span class="guide-nav-icon">${g.icon}</span>
+              <span class="guide-nav-label">${esc(g.title)}</span>
+              ${g.defaultWeb ? `<span class="guide-web-badge">TOOL</span>` : (g.videos?.length ? `<span class="guide-web-badge">YT</span>` : '')}
+            </button>
+          `).join('')}
+        </div>
+      `).join('')}
+    </aside>
+
+    <article class="guide-reader">
+      <div class="guide-header">
+        <div>
+          <div class="guide-kicker">${esc(current.group)}</div>
+          <h2 class="guide-title">${current.icon} ${esc(current.title)}</h2>
+          <p class="guide-summary">${esc(current.summary)}</p>
+        </div>
+        <div class="guide-header-actions">
+          ${current.webUrl ? `
+            <button type="button" class="btn ${!showWeb ? 'primary' : 'secondary'} sm" id="guide-mode-builtin">📖 Overview</button>
+            <button type="button" class="btn ${showWeb ? 'primary' : 'secondary'} sm" id="guide-mode-web">🌐 Live Tool</button>
+            <a class="btn ghost sm" href="${esc(current.webUrl)}" target="_blank" rel="noreferrer">Open in Browser ↗</a>
+          ` : ''}
+        </div>
+      </div>
+
+      ${showWeb ? `
+        <div class="guide-web-wrap">
+          <div class="guide-web-bar">
+            <span>🌐 ${esc(current.webUrl)}</span>
+            <a class="link-btn" href="${esc(current.webUrl)}" target="_blank" rel="noreferrer">Open in Browser ↗</a>
+          </div>
+          <iframe class="guide-iframe" src="${esc(current.webUrl)}" title="${esc(current.title)}" referrerpolicy="no-referrer"></iframe>
+        </div>
+      ` : `
+        <div class="guide-body">
+          ${current.content}
+          ${videosHtml}
+          ${resourcesHtml}
+        </div>
+      `}
+    </article>
+  `;
+
+  container.querySelectorAll('[data-guide-id]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const next = GUIDES_CATALOG.find(x => x.id === btn.dataset.guideId);
+      if (!next) return;
+      uiState.activeGuideId = next.id;
+      uiState.guideWebMode = Boolean(next.defaultWeb);
+      renderGuidesView();
+      $('content-scroll').scrollTop = 0;
+    });
+  });
+
+  $('guide-mode-builtin')?.addEventListener('click', () => {
+    uiState.guideWebMode = false;
+    renderGuidesView();
+  });
+  $('guide-mode-web')?.addEventListener('click', () => {
+    uiState.guideWebMode = true;
+    renderGuidesView();
+  });
+
+  container.querySelectorAll('[data-guide-jump]').forEach(btn => {
+    btn.addEventListener('click', () => switchView(btn.dataset.guideJump));
+  });
+
+  container.querySelectorAll('[data-guide-search]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      uiState.q = btn.dataset.guideSearch;
+      $('search-input').value = uiState.q;
+      $('search-clear').classList.remove('hidden');
+      switchView('browse', { tag: 'all' });
+    });
+  });
+}
+
 // ---------- Crash & Freeze Doctor View ----------
 
 async function fetchCrashDoctorView() {
@@ -2517,25 +2849,25 @@ async function fetchCrashDoctorView() {
             ${d.issues.length ? `Found ${d.issues.length} issue${d.issues.length === 1 ? '' : 's'} across your KSP settings, shaders, and crash logs.` : 'Zero conflicts, MSAA bugs, or GPU readback crashes found in your setup!'}
           </p>
           <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-family:var(--mono);font-size:11.5px;color:var(--text-dim);">
-            <span>GPU: ${esc(hw.gpuName || 'Unknown')} (${hw.vramGB ? `${hw.vramGB} GB VRAM` : `${hw.totalRamGB || '?'} GB RAM`})</span>
+            <span>Graphics: ${esc(hw.gpuName || 'Unknown')} (${hw.vramGB ? `${hw.vramGB} GB` : `${hw.totalRamGB || '?'} GB RAM`})</span>
             <span>KSP.log: ${d.logs.kspLogExists ? `${fmtBytes(d.logs.kspLogSize)} (${fmtDate(d.logs.kspLogMtime)})` : 'Not found'}</span>
             <span>Player.log: ${d.logs.playerLogExists ? `${fmtBytes(d.logs.playerLogSize)}` : 'Not found'}</span>
           </div>
         </div>
-        ${d.parallax?.installed && !d.parallax?.tuned ? `<button class="btn primary sm" id="doc-quick-tune">⚡ 1-Click 1080p Safe Parallax Tune</button>` : ''}
+        ${d.parallax?.installed && !d.parallax?.tuned ? `<button class="btn primary sm" id="doc-quick-tune">⚡ 1-Click 1080p Safe Parallax Settings</button>` : ''}
       </div>
 
       <section class="settings-card">
         <h2>Diagnostic Findings (${d.issues.length})</h2>
-        ${d.issues.length ? d.issues.map(iss => `
+        ${d.issues.length ? d.issues.map((iss, idx) => `
           <div class="doctor-issue ${esc(iss.severity)}">
             <div>
               <div class="doctor-issue-title">${iss.severity === 'critical' ? '🔴 ' : '🟡 '}${esc(iss.title)}</div>
               <div class="doctor-issue-detail">${esc(iss.detail)}</div>
             </div>
-            ${iss.fixId ? `<button class="btn primary sm" data-doc-fix="${esc(iss.fixId)}">⚡ ${esc(iss.fixLabel || 'Apply 1-Click Fix')}</button>` : ''}
+            ${iss.fixId ? `<button class="btn primary sm" data-doc-fix="${esc(iss.fixId)}" data-doc-idx="${idx}">⚡ ${esc(iss.fixLabel || 'Apply 1-Click Fix')}</button>` : ''}
           </div>
-        `).join('') : `<div class="modal-note">✓ Everything looks clean! Hardware MSAA, Terrain Shaders, VRAM budget, and dependencies all passed.</div>`}
+        `).join('') : `<div class="modal-note">✓ Everything looks clean! Hardware AA, Terrain Shaders, Graphics Memory, and dependencies all passed.</div>`}
       </section>
 
       ${d.topExceptions?.length ? `
@@ -2557,7 +2889,7 @@ async function fetchCrashDoctorView() {
       <section class="settings-card">
         <h2>Recent Error &amp; Exception Lines (${d.recentErrors?.length || 0})</h2>
         ${d.recentErrors?.length
-          ? `<pre class="file-preview-code" style="max-height:300px;">${esc(d.recentErrors.join('\n'))}</pre>`
+          ? `<pre class="file-preview-code doctor-log-box" style="max-height:300px;">${esc(d.recentErrors.join('\n'))}</pre>`
           : `<div class="modal-note">No [ERR] or [EXC] entries found in the tail of your KSP logs.</div>`
         }
       </section>
@@ -2577,10 +2909,21 @@ async function fetchCrashDoctorView() {
 
     container.querySelectorAll('[data-doc-fix]').forEach(btn => {
       btn.addEventListener('click', async () => {
+        const fixId = btn.dataset.docFix;
+        if (fixId === 'install-missing-deps') {
+          const iss = d.issues[parseInt(btn.dataset.docIdx, 10)];
+          const depIds = iss?.missingDepIds || [];
+          if (!depIds.length) return;
+          runCkanAction('install', depIds, {
+            skipProfilePicker: true,
+            onSuccess: () => fetchCrashDoctorView(),
+          });
+          return;
+        }
         const res = await fetch('/api/crash-doctor/fix', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fixId: btn.dataset.docFix }),
+          body: JSON.stringify({ fixId }),
         });
         const out = await res.json();
         if (!res.ok) return toast(out.error || 'Fix failed', 'err');
@@ -2886,6 +3229,7 @@ async function updateCommandPalette(rawQuery) {
     { group: 'Navigation', icon: '🔍', title: 'Mods Store', sub: 'Browse & install KSP mods', meta: 'View', run: () => switchView('browse') },
     { group: 'Navigation', icon: '🗂', title: 'Profiles', sub: 'Switch or share modpack profiles', meta: 'View', run: () => switchView('profiles') },
     { group: 'Navigation', icon: '📦', title: 'Modpacks Hub', sub: 'Official & community curated presets', meta: 'View', run: () => switchView('modpacks') },
+    { group: 'Navigation', icon: '📖', title: 'KSP & Orbit Guides', sub: 'Orbit, Mun, Docking, Delta-V & Launch Window Planner', meta: 'View', run: () => switchView('guides') },
     { group: 'Navigation', icon: '📁', title: 'GameData Folder Explorer', sub: 'Browse and preview .cfg files', meta: 'View', run: () => switchView('files') },
     { group: 'Navigation', icon: '⚙', title: 'Launcher Settings', sub: 'Themes, VRAM guard, saves & launch flags', meta: 'View', run: () => switchView('settings') },
   ];
@@ -3064,6 +3408,25 @@ async function openFirstBootSetupModal() {
 // ---------- Event Wiring ----------
 
 function init() {
+  // Integrated frameless window controls (Electron only)
+  if (window.orbitWindow) {
+    $('win-controls')?.classList.remove('hidden');
+    const setMaxIcon = isMax => {
+      const icon = $('win-max-icon');
+      const btn = $('win-maximize');
+      if (!icon || !btn) return;
+      btn.title = isMax ? 'Restore' : 'Maximize';
+      icon.innerHTML = isMax
+        ? '<path d="M3.5 3.5V2a.8.8 0 0 1 .8-.8h5.7a.8.8 0 0 1 .8.8v5.7a.8.8 0 0 1-.8.8H8.5"/><rect x="1.5" y="3.5" width="7" height="7" rx="1"/>'
+        : '<rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1.2"/>';
+    };
+    window.orbitWindow.isMaximized().then(setMaxIcon).catch(() => {});
+    window.orbitWindow.onMaximizedChange(setMaxIcon);
+    $('win-minimize')?.addEventListener('click', () => window.orbitWindow.minimize());
+    $('win-maximize')?.addEventListener('click', () => window.orbitWindow.toggleMaximize());
+    $('win-close')?.addEventListener('click', () => window.orbitWindow.close());
+  }
+
   // Sidebar navigation
   document.querySelectorAll('.nav-item[data-view]').forEach(btn => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
