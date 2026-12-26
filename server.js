@@ -160,12 +160,78 @@ const DEFAULT_KSP_PATH = 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Ker
 let DATA_DIR = path.join(APPDATA, 'Orbit');
 let PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 let SETTINGS_FILE = path.join(DATA_DIR, 'orbit-settings.json');
+let THUMB_CACHE_FILE = path.join(DATA_DIR, 'thumb-cache.json');
+let thumbCache = {};
+let thumbSaveTimer = null;
+
+function loadThumbCache() {
+  try {
+    if (fs.existsSync(THUMB_CACHE_FILE)) {
+      thumbCache = JSON.parse(fs.readFileSync(THUMB_CACHE_FILE, 'utf8')) || {};
+    }
+  } catch { thumbCache = {}; }
+}
+
+function scheduleSaveThumbCache() {
+  if (thumbSaveTimer) return;
+  thumbSaveTimer = setTimeout(() => {
+    thumbSaveTimer = null;
+    try { fs.writeFileSync(THUMB_CACHE_FILE, JSON.stringify(thumbCache), 'utf8'); } catch {}
+  }, 1500);
+}
+
+async function resolveModThumb(mod) {
+  if (!mod) return null;
+  if (Object.prototype.hasOwnProperty.call(thumbCache, mod.id)) {
+    return thumbCache[mod.id];
+  }
+
+  let url = null;
+  const res = mod.resources || {};
+
+  // 1. SpaceDock API real mod banner screenshot
+  if (res.spacedock) {
+    const m = String(res.spacedock).match(/spacedock\.info\/mod\/(\d+)/i);
+    if (m) {
+      try {
+        const apiRes = await fetch(`https://spacedock.info/api/mod/${m[1]}`, {
+          headers: { 'User-Agent': `Orbit-Mod-Manager/${APP_VERSION}` },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (apiRes.ok) {
+          const data = await apiRes.json();
+          if (data && data.background) {
+            url = data.background.startsWith('http')
+              ? data.background
+              : `https://spacedock.info${data.background.startsWith('/') ? '' : '/'}${data.background}`;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // 2. GitHub OpenGraph repo banner fallback (instant, no API rate limit!)
+  if (!url && res.repository) {
+    const gh = String(res.repository).match(/github\.com\/([^/\s]+)\/([^/\s#?]+)/i);
+    if (gh) {
+      const owner = gh[1];
+      const repo = gh[2].replace(/\.git$/i, '');
+      url = `https://opengraph.githubassets.com/1/${owner}/${repo}`;
+    }
+  }
+
+  thumbCache[mod.id] = url;
+  scheduleSaveThumbCache();
+  return url;
+}
 
 function initDataDir(customDir) {
   DATA_DIR = customDir || path.join(APPDATA, 'Orbit');
   PROFILES_DIR = path.join(DATA_DIR, 'profiles');
   SETTINGS_FILE = path.join(DATA_DIR, 'orbit-settings.json');
+  THUMB_CACHE_FILE = path.join(DATA_DIR, 'thumb-cache.json');
   fs.mkdirSync(PROFILES_DIR, { recursive: true });
+  loadThumbCache();
 
   // One-time migration of legacy local profiles from dev folder if new folder is empty
   try {
@@ -546,6 +612,7 @@ function loadCkanData(forceRepoReload = false) {
     modsById,
     modsList,
     installedCount,
+    explicitInstalledCount: installedMods.filter(m => !m.autoInstalled).length,
     updatesCount,
     compatibleCount,
     gameDataSize: prevSize,
@@ -602,11 +669,17 @@ function startOrbitJob(title, runnerFn, forceRepoReloadOnFinish = false) {
     pushEvent('log', { line: text });
   };
 
-  const onProgress = pct => {
+  const onProgress = (pct, stats = null) => {
     const clamped = Math.min(100, Math.max(0, Math.round(pct)));
-    if (clamped !== job.progress) {
+    if (clamped !== job.progress || stats) {
       job.progress = clamped;
-      pushEvent('progress', { progress: clamped });
+      pushEvent('progress', {
+        progress: clamped,
+        speedBps: stats?.speedBps || 0,
+        etaSec: stats?.etaSec ?? null,
+        downloadedBytes: stats?.downloadedBytes || 0,
+        totalBytes: stats?.totalBytes || 0,
+      });
     }
   };
 
@@ -707,7 +780,7 @@ function saveProfileFile(profile) {
 const STOCK_GAMEDATA_KEEP = new Set(['squad', 'squadexpansion']);
 
 function readOrbitSettings() {
-  const defaults = { switchMode: 'ckan' }; // 'ckan' | 'instant'
+  const defaults = { switchMode: 'ckan', theme: 'orbital', setupCompleted: false };
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
       return { ...defaults, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) };
@@ -873,6 +946,7 @@ const server = http.createServer(async (req, res) => {
       kspVersion: state.kspVersion,
       compatVersions: state.compatVersions,
       installedCount: state.installedCount,
+      explicitInstalledCount: state.explicitInstalledCount ?? state.installedCount,
       updatesCount: state.updatesCount,
       compatibleCount: state.compatibleCount,
       totalCount: state.modsList.length,
@@ -880,6 +954,8 @@ const server = http.createServer(async (req, res) => {
       profilesCount: profiles.length,
       activeProfileName: matched ? matched.name : null,
       switchMode: readOrbitSettings().switchMode,
+      theme: readOrbitSettings().theme || 'orbital',
+      setupCompleted: Boolean(readOrbitSettings().setupCompleted),
       kspRunning: isKspRunning(),
       activeJob: activeJob && activeJob.status === 'running'
         ? { id: activeJob.id, title: activeJob.title, progress: activeJob.progress }
@@ -954,6 +1030,22 @@ const server = http.createServer(async (req, res) => {
     }));
 
     return sendJson(res, 200, { items, total, page: safePage, pages });
+  }
+
+  // API: Batch Mod Thumbnails (SpaceDock banners + GitHub previews, locally cached)
+  if (req.method === 'POST' && pathname === '/api/thumbs') {
+    try {
+      const body = await readJsonBody(req);
+      const ids = Array.isArray(body.ids) ? body.ids.slice(0, 60) : [];
+      const thumbs = {};
+      await Promise.all(ids.map(async id => {
+        const mod = state.modsById.get(id);
+        if (mod) thumbs[id] = await resolveModThumb(mod);
+      }));
+      return sendJson(res, 200, { thumbs });
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
   }
 
   // API: Single Mod Detail
@@ -1065,12 +1157,25 @@ const server = http.createServer(async (req, res) => {
         const out = fs.createWriteStream(destPath);
         const reader = resDl.body.getReader();
         let received = 0;
+        let lastReport = Date.now();
+        let lastBytes = 0;
+        let smoothBps = 0;
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           out.write(Buffer.from(value));
           received += value.length;
-          if (total > 0) onProgress(Math.min(95, Math.round((received / total) * 95)));
+          const now = Date.now();
+          const dt = (now - lastReport) / 1000;
+          if (dt >= 0.35) {
+            const instBps = (received - lastBytes) / dt;
+            smoothBps = smoothBps > 0 ? (smoothBps * 0.65 + instBps * 0.35) : instBps;
+            lastReport = now;
+            lastBytes = received;
+            const pct = total > 0 ? Math.min(95, Math.round((received / total) * 95)) : 0;
+            const etaSec = (total > 0 && smoothBps > 100) ? Math.round(Math.max(0, total - received) / smoothBps) : null;
+            onProgress(pct, { speedBps: smoothBps, etaSec, downloadedBytes: received, totalBytes: total });
+          }
         }
         await new Promise((resolve, reject) => {
           out.on('finish', resolve);
@@ -1295,6 +1400,12 @@ const server = http.createServer(async (req, res) => {
       const next = {};
       if (body.switchMode === 'ckan' || body.switchMode === 'instant') {
         next.switchMode = body.switchMode;
+      }
+      if (['orbital', 'emerald', 'solar', 'crimson', 'nebula', 'stealth'].includes(body.theme)) {
+        next.theme = body.theme;
+      }
+      if (typeof body.setupCompleted === 'boolean') {
+        next.setupCompleted = body.setupCompleted;
       }
       if (body.autoDetectKsp) {
         next.kspPath = engine.detectKspPath('');
@@ -1682,6 +1793,15 @@ const server = http.createServer(async (req, res) => {
   const fullPath = path.join(PUBLIC_DIR, filePath);
   if (fullPath.startsWith(PUBLIC_DIR) && fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
     const ext = path.extname(fullPath).toLowerCase();
+    if (filePath === '/index.html') {
+      const savedTheme = readOrbitSettings().theme || 'orbital';
+      let html = fs.readFileSync(fullPath, 'utf8');
+      if (savedTheme && savedTheme !== 'orbital') {
+        html = html.replace('<html lang="en">', `<html lang="en" data-theme="${savedTheme}">`);
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(html);
+    }
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
     return fs.createReadStream(fullPath).pipe(res);
   }

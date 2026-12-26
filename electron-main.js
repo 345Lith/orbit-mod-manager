@@ -2,6 +2,9 @@ const { app, BrowserWindow, shell } = require('electron');
 const path = require('path');
 const { startServer } = require('./server');
 
+// Avoid Windows Chromium disk-cache lock / permission errors (0x5) on localhost UI
+app.commandLine.appendSwitch('disable-http-cache');
+
 let mainWindow = null;
 let serverHandle = null;
 

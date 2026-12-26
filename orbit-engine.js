@@ -459,14 +459,29 @@ async function downloadModArchive(mod, dataDir, onLog, onStepProgress) {
       const out = fs.createWriteStream(tmpPath);
       const reader = res.body.getReader();
       let received = 0;
+      const dlStart = Date.now();
+      let lastReport = dlStart;
+      let lastBytes = 0;
+      let smoothBps = 0;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         out.write(Buffer.from(value));
         received += value.length;
-        if (total > 0) {
-          onStepProgress(Math.min(99, Math.round((received / total) * 100)));
+
+        const now = Date.now();
+        const dt = (now - lastReport) / 1000;
+        if (dt >= 0.35) {
+          const instantBps = (received - lastBytes) / dt;
+          smoothBps = smoothBps > 0 ? (smoothBps * 0.65 + instantBps * 0.35) : instantBps;
+          lastReport = now;
+          lastBytes = received;
+
+          const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0;
+          const remaining = total > 0 ? Math.max(0, total - received) : 0;
+          const etaSec = (total > 0 && smoothBps > 100) ? Math.round(remaining / smoothBps) : null;
+          onStepProgress(pct, { speedBps: smoothBps, etaSec, downloadedBytes: received, totalBytes: total });
         }
       }
       await new Promise((resolve, reject) => {
@@ -672,9 +687,9 @@ async function runNativeInstall(requestedIds, { kspPath, dataDir, modsById, onLo
   const archives = [];
   for (let i = 0; i < toInstall.length; i++) {
     const item = toInstall[i];
-    const zipPath = await downloadModArchive(item.mod, dataDir, onLog, stepPct => {
+    const zipPath = await downloadModArchive(item.mod, dataDir, onLog, (stepPct, stats) => {
       const overall = Math.round(((i + stepPct / 100) / toInstall.length) * 60);
-      onProgress(overall);
+      onProgress(overall, stats || null);
     });
     archives.push({ ...item, zipPath });
   }

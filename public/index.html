@@ -62,9 +62,9 @@
 
         <nav class="nav-group">
           <div class="nav-label">General</div>
-          <button class="nav-item active" data-view="dashboard" title="Dashboard">
+          <button class="nav-item active" data-view="dashboard" title="Mission Control">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
-            <span class="nav-text">Dashboard</span>
+            <span class="nav-text">Mission Control</span>
           </button>
           <button class="nav-item" data-view="profiles" title="Profiles">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
@@ -133,17 +133,24 @@
               <span>Compatible only</span>
             </label>
             <label class="toggle-chip" id="toggle-auto-wrap">
-              <input type="checkbox" id="toggle-auto" checked />
-              <span>Dependencies</span>
+              <input type="checkbox" id="toggle-auto" />
+              <span>Show dependencies</span>
             </label>
 
-            <select id="sort-select" class="select">
-              <option value="downloads">Most Downloaded</option>
-              <option value="updated">Recently Updated</option>
-              <option value="name">Name (A–Z)</option>
-              <option value="size-desc">Largest First</option>
-              <option value="size-asc">Smallest First</option>
-            </select>
+            <div class="custom-dropdown" id="sort-dropdown">
+              <button type="button" class="dropdown-trigger" id="sort-trigger">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="4" y1="18" x2="9" y2="18"/></svg>
+                <span id="sort-label">Most Downloaded</span>
+                <svg class="chev" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="dropdown-menu hidden" id="sort-menu">
+                <button type="button" class="dropdown-option active" data-sort="downloads"><span>Most Downloaded</span><span class="opt-check">✓</span></button>
+                <button type="button" class="dropdown-option" data-sort="updated"><span>Recently Updated</span><span class="opt-check">✓</span></button>
+                <button type="button" class="dropdown-option" data-sort="name"><span>Name (A–Z)</span><span class="opt-check">✓</span></button>
+                <button type="button" class="dropdown-option" data-sort="size-desc"><span>Largest First</span><span class="opt-check">✓</span></button>
+                <button type="button" class="dropdown-option" data-sort="size-asc"><span>Smallest First</span><span class="opt-check">✓</span></button>
+              </div>
+            </div>
 
             <div class="segmented" title="Layout">
               <button class="seg-btn active" id="layout-grid" aria-label="Grid view">
@@ -195,99 +202,90 @@
 
         <!-- Scrollable Content -->
         <div class="content-scroll" id="content-scroll">
-          <!-- Dashboard View -->
+          <!-- Mission Control Launchpad View -->
           <section class="dashboard-view" id="dashboard-view">
-            <div class="dash-header">
-              <h1>Dashboard</h1>
-              <p>Discover featured, trending, and installed mods for Kerbal Space Program</p>
-            </div>
-
-            <!-- Hero Featured Mod Card -->
-            <div class="hero-card" id="hero-card">
+            <!-- Active Setup Launchpad Hero -->
+            <div class="mc-hero" id="mc-hero">
               <div class="hero-bg"></div>
               <div class="hero-scrim"></div>
-              <div class="hero-content">
-                <div class="hero-kicker">
-                  <span>✦ FEATURED KSP MOD</span>
-                  <div class="hero-dots" id="hero-dots"></div>
+              <div class="mc-hero-content">
+                <div class="mc-kicker" id="mc-kicker">
+                  <span class="status-dot"></span>
+                  <span id="mc-status-text">READY FOR LAUNCH · KSP 1.12.5</span>
                 </div>
-                <h2 class="hero-title" id="hero-title">Parallax Continued</h2>
-                <div class="hero-author" id="hero-author">By Linx</div>
-                <p class="hero-desc" id="hero-desc">Overhauls planet shaders and adds lush 3D grass, forests, rocks, and surface clutter across the Kerbol system.</p>
-                <div class="hero-footer">
-                  <div class="hero-meta" id="hero-meta">
-                    <span class="hero-tag">GRAPHICS</span>
-                    <span class="hero-stat">↓ 2.2M</span>
-                  </div>
-                  <button class="hero-cta" id="hero-view-btn">View Mod →</button>
+                <h1 class="mc-title" id="mc-profile-title">Visual Overhaul</h1>
+                <p class="mc-subtitle" id="mc-profile-sub">Loading active KSP setup...</p>
+                <div class="mc-hero-actions">
+                  <button class="btn launch-hero" id="mc-launch-btn">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                    <span>Launch KSP</span>
+                  </button>
+                  <button class="btn danger hidden" id="mc-kill-btn">■ Kill KSP</button>
+                  <button class="btn secondary" id="mc-view-mods">View Installed Mods</button>
+                  <button class="btn ghost" id="mc-browse-store">Browse Store →</button>
                 </div>
               </div>
             </div>
 
-            <!-- Dashboard Category Tabs -->
-            <div class="dash-cats" id="dash-cats">
-              <button class="cat-tab active" data-dash-tag="graphics">Graphics</button>
-              <button class="cat-tab" data-dash-tag="parts">Parts</button>
-              <button class="cat-tab" data-dash-tag="plugin">Plugins</button>
-              <button class="cat-tab" data-dash-tag="career">Career</button>
-              <button class="cat-tab" data-dash-tag="science">Science</button>
-              <button class="cat-tab" data-dash-tag="physics">Physics</button>
-              <button class="cat-tab" data-dash-tag="sound">Sound</button>
-              <button class="cat-tab" data-dash-tag="planet-pack">Planet Packs</button>
-              <button class="cat-tab" data-dash-tag="config">Configs</button>
+            <!-- Quick-Switch Profiles Dock -->
+            <div class="mc-section">
+              <div class="mc-section-head">
+                <h2>Your Profiles</h2>
+                <button class="link-btn" id="mc-manage-profiles">Manage all profiles →</button>
+              </div>
+              <div class="mc-profiles-dock" id="mc-profiles-dock"></div>
             </div>
 
-            <!-- Stats Strip + Quick Actions -->
-            <div class="stats-strip">
-              <div class="stats-group">
-                <button class="stat-tile" data-jump-view="installed">
-                  <div class="stat-icon">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-                  </div>
-                  <div>
-                    <div class="stat-label">INSTALLED</div>
-                    <div class="stat-value" id="stat-installed">0</div>
-                  </div>
-                </button>
-                <button class="stat-tile" data-jump-view="updates">
-                  <div class="stat-icon">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/></svg>
-                  </div>
-                  <div>
-                    <div class="stat-label">UPDATES</div>
-                    <div class="stat-value" id="stat-updates">0</div>
-                  </div>
-                </button>
-                <button class="stat-tile" data-jump-view="profiles">
-                  <div class="stat-icon">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/></svg>
-                  </div>
-                  <div>
-                    <div class="stat-label">PROFILES</div>
-                    <div class="stat-value" id="stat-profiles">0</div>
-                  </div>
-                </button>
+            <!-- 2-Column Bento: Featured Modpacks + Mission Telemetry -->
+            <div class="mc-bento">
+              <div class="mc-panel">
+                <div class="mc-section-head">
+                  <h2>Curated Modpacks</h2>
+                  <button class="link-btn" id="mc-all-modpacks">Open Modpacks Hub →</button>
+                </div>
+                <div class="mc-pack-list" id="mc-pack-list"></div>
               </div>
 
-              <div class="stats-actions">
-                <button class="btn secondary" id="dash-manage-profiles">Manage Profiles</button>
-                <button class="btn accent-solid" id="dash-browse-store">Browse Store →</button>
-              </div>
-            </div>
+              <div class="mc-panel">
+                <div class="mc-section-head">
+                  <h2>Mission Telemetry</h2>
+                  <button class="link-btn" id="mc-open-settings">Settings →</button>
+                </div>
+                <div class="mc-telemetry-grid" id="mc-telemetry-grid">
+                  <button class="telem-box" data-jump-view="installed">
+                    <div class="telem-label">ACTIVE MODS</div>
+                    <div class="telem-val" id="stat-installed">0</div>
+                  </button>
+                  <button class="telem-box" data-jump-view="updates">
+                    <div class="telem-label">MOD UPDATES</div>
+                    <div class="telem-val" id="stat-updates">0</div>
+                  </button>
+                  <button class="telem-box" data-jump-view="profiles">
+                    <div class="telem-label">SAVED PROFILES</div>
+                    <div class="telem-val" id="stat-profiles">0</div>
+                  </button>
+                  <button class="telem-box" data-jump-view="settings">
+                    <div class="telem-label">SWITCH ENGINE</div>
+                    <div class="telem-val sm" id="stat-switch-mode">Space-Saving</div>
+                  </button>
+                </div>
 
-            <!-- Popular Mods Shelf -->
-            <div class="shelf-head">
-              <div class="shelf-title">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                <span>Popular in <em id="shelf-cat-name">Graphics</em></span>
-              </div>
-              <div class="shelf-controls">
-                <button class="icon-btn small" id="shelf-prev" title="Scroll left">‹</button>
-                <button class="icon-btn small" id="shelf-next" title="Scroll right">›</button>
-                <button class="btn ghost sm" id="shelf-random" title="Open a random top mod">🎲 Random</button>
+                <div class="telem-storage">
+                  <div class="telem-storage-head">
+                    <span id="telem-gd-size">GameData: —</span>
+                    <span id="telem-free-space">Free: —</span>
+                  </div>
+                  <div class="telem-bar"><div class="telem-bar-fill" id="telem-bar-fill" style="width:12%"></div></div>
+                </div>
+
+                <div class="mc-quick-tools">
+                  <button class="btn secondary sm" data-jump-view="files">📁 GameData Explorer</button>
+                  <button class="btn secondary sm" id="mc-sync-btn">↻ Sync Mod Catalog</button>
+                  <button class="btn secondary sm" data-jump-view="modpacks">📦 Modpacks Hub</button>
+                  <button class="btn secondary sm" id="mc-check-app-btn">⬆ Check Orbit Update</button>
+                </div>
               </div>
             </div>
-            <div class="shelf-row" id="dash-shelf"></div>
           </section>
 
           <!-- Standard Views (Library / Store / Updates / Profiles) -->

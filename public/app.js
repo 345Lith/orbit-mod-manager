@@ -7,7 +7,7 @@ const uiState = {
   dashTag: 'graphics',
   sort: 'downloads',
   compatible: true,
-  showAuto: true,
+  showAuto: false,
   layout: 'grid',
   page: 1,
   pages: 1,
@@ -42,6 +42,29 @@ function fmtBytes(b) {
   let val = b;
   while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
   return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+}
+
+function fmtSpeed(bps) {
+  if (!bps || bps < 1) return '';
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+  let i = 0;
+  let val = bps;
+  while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+  return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+}
+
+function fmtDuration(sec, exactSubMin = false) {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) {
+    return exactSubMin ? `${sec.toFixed(1)}s` : `${s}s`;
+  }
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const remS = s % 60;
+  if (hrs > 0) {
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  }
+  return remS > 0 ? `${mins}m ${remS}s` : `${mins}m`;
 }
 
 function fmtDate(iso) {
@@ -100,10 +123,35 @@ function switchView(view, opts = {}) {
 
 // ---------- API & Status ----------
 
+const UI_THEMES = [
+  { id: 'orbital', name: 'Orbital Blue', orb: 'linear-gradient(135deg, #7dd3fc, #6c8cff)' },
+  { id: 'emerald', name: 'Kerbal Emerald', orb: 'linear-gradient(135deg, #34d399, #14b8a6)' },
+  { id: 'solar', name: 'Solar Flare', orb: 'linear-gradient(135deg, #fbbf24, #f97316)' },
+  { id: 'crimson', name: 'Crimson', orb: 'linear-gradient(135deg, #fb7185, #e11d48)' },
+  { id: 'nebula', name: 'Nebula Violet', orb: 'linear-gradient(135deg, #c084fc, #9333ea)' },
+  { id: 'stealth', name: 'Stealth Mono', orb: 'linear-gradient(135deg, #f1f5f9, #64748b)' },
+];
+
+let currentThemeId = document.documentElement.getAttribute('data-theme') || 'orbital';
+
+function applyTheme(themeId) {
+  const id = themeId || 'orbital';
+  currentThemeId = id;
+  if (id === 'orbital') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', id);
+  try { localStorage.setItem('orbit_theme', id); } catch {}
+}
+
+let themeSyncedFromServer = false;
+
 async function fetchStatus() {
   const res = await fetch('/api/status');
   const s = await res.json();
 
+  if (s.theme && !themeSyncedFromServer) {
+    themeSyncedFromServer = true;
+    applyTheme(s.theme);
+  }
   if (s.appVersion) {
     $('app-version-label').textContent = `KSP Mod Manager v${s.appVersion}`;
   }
@@ -111,19 +159,33 @@ async function fetchStatus() {
     ? `KSP ${s.kspVersion} Running`
     : `KSP ${s.kspVersion} Connected`;
   $('btn-kill-ksp').classList.toggle('hidden', !s.kspRunning);
+  const mainModCount = s.explicitInstalledCount ?? s.installedCount;
   $('gamedata-size').textContent = `GameData: ${fmtBytes(s.gameDataSize)}`;
-  $('launch-mod-count').textContent = `${s.installedCount} mod${s.installedCount === 1 ? '' : 's'}`;
-  $('badge-installed').textContent = s.installedCount;
+  $('launch-mod-count').textContent = `${mainModCount} mod${mainModCount === 1 ? '' : 's'}`;
+  $('badge-installed').textContent = mainModCount;
   $('badge-compatible').textContent = fmtNum(s.compatibleCount);
   $('badge-updates').textContent = s.updatesCount;
   $('badge-updates').classList.toggle('hidden', s.updatesCount === 0);
   $('badge-profiles').textContent = s.profilesCount ?? 0;
 
-  $('stat-installed').textContent = s.installedCount;
+  $('stat-installed').textContent = mainModCount;
   $('stat-updates').textContent = s.updatesCount;
   $('stat-profiles').textContent = s.profilesCount ?? 0;
+  const swEl = $('stat-switch-mode');
+  if (swEl) swEl.textContent = s.switchMode === 'instant' ? '⚡ Instant Swap' : 'Space-Saving';
 
   $('top-profile-name').textContent = s.activeProfileName || 'Custom Setup';
+
+  // Keep Mission Control hero synced live
+  const mcTitle = $('mc-profile-title');
+  if (mcTitle) {
+    mcTitle.textContent = s.activeProfileName || 'Custom KSP Setup';
+    $('mc-status-text').textContent = s.kspRunning
+      ? `FLIGHT IN PROGRESS · KSP ${s.kspVersion}`
+      : `READY FOR LAUNCH · KSP ${s.kspVersion}`;
+    $('mc-profile-sub').textContent = `${mainModCount} active mods · ${fmtBytes(s.gameDataSize)} GameData · ${s.switchMode === 'instant' ? 'Instant Swap enabled' : 'Space-Saving mode'}`;
+    $('mc-kill-btn').classList.toggle('hidden', !s.kspRunning);
+  }
 
   if (s.activeJob && !uiState.busy) {
     attachJobStream(s.activeJob.id, s.activeJob.title);
@@ -131,109 +193,74 @@ async function fetchStatus() {
   return s;
 }
 
-// ---------- Dashboard ----------
-
-const FEATURED_IDS = ['ParallaxContinued', 'Deferred', 'Firefly', 'AstronomersVisualPack', 'Waterfall', 'ReStock'];
+// ---------- Mission Control Launchpad ----------
 
 async function loadDashboard() {
-  // Load featured mods for hero carousel
-  if (!uiState.featuredMods.length) {
-    const loaded = [];
-    for (const id of FEATURED_IDS) {
-      try {
-        const r = await fetch(`/api/mods/${encodeURIComponent(id)}`);
-        if (r.ok) loaded.push(await r.json());
-      } catch {}
-    }
-    uiState.featuredMods = loaded;
-  }
-  renderHero();
-  await loadDashShelf(uiState.dashTag);
-}
+  try {
+    const [profRes, packRes, setRes] = await Promise.all([
+      fetch('/api/profiles'),
+      fetch('/api/modpacks'),
+      fetch('/api/settings'),
+    ]);
+    const { profiles = [] } = await profRes.json();
+    const { packs = [] } = await packRes.json();
+    const settings = await setRes.json();
 
-function renderHero() {
-  const mods = uiState.featuredMods;
-  if (!mods.length) return;
-  const m = mods[uiState.featuredIdx % mods.length];
+    // 1. Render Quick-Switch Profiles Dock
+    const dock = $('mc-profiles-dock');
+    dock.innerHTML = profiles.slice(0, 5).map(p => {
+      const isActive = Boolean(p.diff?.isExactMatch);
+      return `
+        <button class="dock-card ${isActive ? 'active' : ''}" style="--prof-color:${esc(p.color || '#7dd3fc')}" data-dock-prof="${esc(p.id)}">
+          <div class="dock-card-top">
+            <span class="dock-card-name" title="${esc(p.name)}">${esc(p.name)}</span>
+            ${isActive ? `<span class="pill installed">Active</span>` : ''}
+          </div>
+          <div class="dock-card-meta">${p.explicitCount ?? (p.mods || []).length} mods · ${fmtBytes(p.totalSize)}</div>
+        </button>
+      `;
+    }).join('') + `
+      <button class="dock-card add-card" id="mc-dock-new">+ Save Current / New</button>
+    `;
 
-  $('hero-title').textContent = m.name;
-  $('hero-author').textContent = `By ${m.author}`;
-  $('hero-desc').textContent = m.abstract || m.description || '';
-  const primaryTag = (m.tags?.[0] || 'graphics').toUpperCase();
-  $('hero-meta').innerHTML = `
-    <span class="hero-tag">${esc(primaryTag)}</span>
-    <span>↓ ${fmtNum(m.downloads)}</span>
-    <span>${m.installed ? '✓ Installed' : fmtBytes(m.installSize || m.downloadSize)}</span>
-  `;
-
-  $('hero-dots').innerHTML = mods.map((_, idx) =>
-    `<button class="hero-dot ${idx === uiState.featuredIdx ? 'active' : ''}" data-hidx="${idx}" aria-label="Featured ${idx + 1}"></button>`
-  ).join('');
-  $('hero-dots').querySelectorAll('.hero-dot').forEach(dot => {
-    dot.addEventListener('click', e => {
-      e.stopPropagation();
-      uiState.featuredIdx = parseInt(dot.dataset.hidx, 10);
-      renderHero();
+    dock.querySelectorAll('[data-dock-prof]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const p = profiles.find(x => x.id === btn.dataset.dockProf);
+        if (!p) return;
+        if (p.diff?.isExactMatch) return toast(`"${p.name}" is already active!`, 'ok');
+        openSwitchProfileModal(p);
+      });
     });
-  });
+    $('mc-dock-new')?.addEventListener('click', () => openCreateProfileModal('current'));
 
-  $('hero-card').onclick = () => openModDetail(m.id);
-  $('hero-view-btn').onclick = e => {
-    e.stopPropagation();
-    openModDetail(m.id);
-  };
-}
-
-async function loadDashShelf(tag) {
-  uiState.dashTag = tag;
-  const labelMap = {
-    graphics: 'Graphics', parts: 'Parts', plugin: 'Plugins', career: 'Career',
-    science: 'Science', physics: 'Physics', sound: 'Sound', 'planet-pack': 'Planet Packs', config: 'Configs',
-  };
-  $('shelf-cat-name').textContent = labelMap[tag] || tag;
-
-  const params = new URLSearchParams({
-    view: 'browse', tag, sort: 'downloads', compatible: '1', page: '1', limit: '16',
-  });
-  const res = await fetch(`/api/mods?${params}`);
-  const data = await res.json();
-  uiState.shelfMods = data.items || [];
-
-  const shelf = $('dash-shelf');
-  shelf.innerHTML = uiState.shelfMods.map(m => `
-    <article class="shelf-card" data-open="${esc(m.id)}">
-      <div class="card-head">
-        <div class="card-title-block">
-          <div class="card-title" title="${esc(m.name)}">${esc(m.name)}</div>
-          <div class="card-author">by ${esc(m.author)}</div>
+    // 2. Render Curated Modpacks 2x2 showcase grid
+    const packList = $('mc-pack-list');
+    packList.innerHTML = packs.slice(0, 4).map(p => `
+      <article class="mc-pack-card" style="--pack-color:${esc(p.color)}" data-mc-pack="${esc(p.id)}">
+        <div class="mc-pack-top">
+          <span class="mc-pack-cat">${esc(p.category)}</span>
+          <span class="mini-tag">${p.modCount} mods</span>
         </div>
-        ${m.installed ? `<span class="pill installed">Installed</span>` : ''}
-      </div>
-      <p class="card-abstract">${esc(m.abstract || 'No summary available.')}</p>
-      <div class="card-foot">
-        <div class="card-stats">
-          <span>↓ ${fmtNum(m.downloads)}</span>
-          <span>${fmtBytes(m.installSize || m.downloadSize)}</span>
+        <div class="mc-pack-title">${esc(p.name)}</div>
+        <div class="mc-pack-desc">${esc(p.description)}</div>
+        <div class="mc-pack-foot">
+          <span>${fmtBytes(p.totalSize)}</span>
+          <span class="mc-pack-cta">Explore →</span>
         </div>
-        ${m.installed
-          ? `<button class="btn secondary sm" data-open-btn="${esc(m.id)}">View</button>`
-          : `<button class="btn primary sm" data-action="install" data-id="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>Install</button>`
-        }
-      </div>
-    </article>
-  `).join('');
-
-  shelf.querySelectorAll('.shelf-card').forEach(card => {
-    card.addEventListener('click', e => {
-      const act = e.target.closest('[data-action]');
-      if (act) {
-        e.stopPropagation();
-        runCkanAction(act.dataset.action, [act.dataset.id]);
-        return;
-      }
-      openModDetail(card.dataset.open);
+      </article>
+    `).join('');
+    packList.querySelectorAll('[data-mc-pack]').forEach(card => {
+      card.addEventListener('click', () => switchView('modpacks'));
     });
-  });
+
+    // 3. Render Storage Telemetry bar
+    const gd = settings.gameDataSize || 0;
+    const free = settings.freeBytes || 0;
+    $('telem-gd-size').textContent = `GameData: ${fmtBytes(gd)}`;
+    $('telem-free-space').textContent = `Drive Free: ${fmtBytes(free)}`;
+    const pct = (gd + free) > 0 ? Math.min(100, Math.max(4, Math.round((gd / (gd + free)) * 100))) : 10;
+    $('telem-bar-fill').style.width = `${pct}%`;
+  } catch {}
 }
 
 // ---------- Mods Fetching & Rendering ----------
@@ -303,7 +330,7 @@ function updateHeaderBar() {
   const isSettings = uiState.view === 'settings';
   $('toggle-compat-wrap').style.display = uiState.view === 'browse' ? 'inline-flex' : 'none';
   $('toggle-auto-wrap').style.display = uiState.view === 'installed' ? 'inline-flex' : 'none';
-  $('sort-select').style.display = (isProfiles || isModpacks || isFiles || isSettings) ? 'none' : '';
+  $('sort-dropdown').style.display = (isProfiles || isModpacks || isFiles || isSettings) ? 'none' : '';
   document.querySelector('.segmented').style.display = (isProfiles || isModpacks || isFiles || isSettings) ? 'none' : 'inline-flex';
   $('btn-submit-modpack').classList.toggle('hidden', !isModpacks);
   $('btn-refresh-modpacks').classList.toggle('hidden', !isModpacks);
@@ -324,6 +351,53 @@ function updateHeaderBar() {
   }
 }
 
+function fallbackIconForMod(tags) {
+  const t = (tags || []).map(x => x.toLowerCase());
+  if (t.includes('graphics')) return '🌌';
+  if (t.includes('parts')) return '🚀';
+  if (t.includes('planet-pack')) return '🪐';
+  if (t.includes('science')) return '🔬';
+  if (t.includes('sound')) return '🔊';
+  if (t.includes('physics')) return '⚛️';
+  if (t.includes('career')) return '🛰️';
+  return '🧩';
+}
+
+const clientThumbCache = new Map();
+
+async function loadThumbnailsForCards(ids) {
+  const missing = ids.filter(id => !clientThumbCache.has(id));
+  if (missing.length) {
+    try {
+      const r = await fetch('/api/thumbs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: missing }),
+      });
+      if (r.ok) {
+        const { thumbs = {} } = await r.json();
+        for (const [id, url] of Object.entries(thumbs)) {
+          clientThumbCache.set(id, url);
+        }
+      }
+    } catch {}
+  }
+
+  for (const id of ids) {
+    const url = clientThumbCache.get(id);
+    if (!url) continue;
+    const img = document.querySelector(`img[data-thumb-id="${CSS.escape(id)}"]`);
+    if (img && img.src !== url) {
+      img.onload = () => {
+        img.classList.add('loaded');
+        img.closest('.mod-banner')?.classList.add('has-img');
+      };
+      img.onerror = () => img.remove();
+      img.src = url;
+    }
+  }
+}
+
 function renderMods(items) {
   const container = $('mod-container');
   container.className = `mod-grid ${uiState.layout === 'list' ? 'list-mode' : ''}`;
@@ -336,8 +410,9 @@ function renderMods(items) {
     return;
   }
 
-  container.innerHTML = items.map(m => {
+  container.innerHTML = items.map((m, idx) => {
     const isQueued = uiState.queueInstall.has(m.id) || uiState.queueRemove.has(m.id);
+    const stagger = Math.min(idx, 12);
     const pills = [];
     if (m.hasUpdate) pills.push(`<span class="pill update">Update</span>`);
     else if (m.installed && m.autoInstalled) pills.push(`<span class="pill dep">Dep</span>`);
@@ -364,32 +439,42 @@ function renderMods(items) {
       : '';
 
     return `
-      <article class="mod-card ${isQueued ? 'queued' : ''}" data-open="${esc(m.id)}">
-        <div class="card-head">
-          <div class="card-title-block">
-            <div class="card-title" title="${esc(m.name)}">${esc(m.name)}</div>
-            <div class="card-author">by ${esc(m.author)}</div>
-          </div>
-          <div class="status-pills">${pills.join('')}</div>
+      <article class="mod-card card-enter ${isQueued ? 'queued' : ''}" style="--stagger:${stagger}" data-open="${esc(m.id)}">
+        <div class="mod-banner">
+          <div class="mod-banner-fallback">${fallbackIconForMod(m.tags)}</div>
+          <img data-thumb-id="${esc(m.id)}" alt="" loading="lazy" />
+          <div class="mod-banner-pills">${pills.join('')}</div>
         </div>
-        <p class="card-abstract">${esc(m.abstract || 'No summary available.')}</p>
-        <div class="card-tags">
-          ${m.tags.slice(0, 4).map(t => `<span class="mini-tag">${esc(t)}</span>`).join('')}
-        </div>
-        <div class="card-foot">
-          <div class="card-stats">
-            <span title="Downloads">↓ ${fmtNum(m.downloads)}</span>
-            <span title="Size">${fmtBytes(m.installSize || m.downloadSize)}</span>
-            <span title="Version">${esc(m.installed ? m.installedVersion : m.version)}</span>
+        <div class="mod-card-body">
+          <div class="card-head">
+            <div class="card-title-block">
+              <div class="card-title" title="${esc(m.name)}">${esc(m.name)}</div>
+              <div class="card-author">by ${esc(m.author)}</div>
+            </div>
           </div>
-          <div class="card-actions">
-            ${queueBtn}
-            ${actionHtml}
+          <p class="card-abstract">${esc(m.abstract || 'No summary available.')}</p>
+          <div class="card-tags">
+            ${m.tags.slice(0, 4).map(t => `<span class="mini-tag">${esc(t)}</span>`).join('')}
+          </div>
+          <div class="card-foot">
+            <div class="card-stats">
+              <span title="Downloads">↓ ${fmtNum(m.downloads)}</span>
+              <span title="Size">${fmtBytes(m.installSize || m.downloadSize)}</span>
+              <span title="Version">${esc(m.installed ? m.installedVersion : m.version)}</span>
+            </div>
+            <div class="card-actions">
+              ${queueBtn}
+              ${actionHtml}
+            </div>
           </div>
         </div>
       </article>
     `;
   }).join('');
+
+  if (uiState.layout === 'grid') {
+    loadThumbnailsForCards(items.map(m => m.id));
+  }
 
   container.querySelectorAll('.mod-card').forEach(card => {
     card.addEventListener('click', e => {
@@ -531,6 +616,7 @@ async function openModDetail(id) {
   }
 
   $('detail-body').innerHTML = `
+    <div class="detail-banner hidden" id="detail-banner-wrap"><img id="detail-banner-img" alt="" /></div>
     <div class="drawer-desc">${esc(m.description || m.abstract || 'No description provided.')}</div>
     <div class="meta-grid">
       <div class="meta-box"><div class="meta-label">Latest Version</div><div class="meta-val">${esc(m.version)}</div></div>
@@ -564,6 +650,21 @@ async function openModDetail(id) {
 
   $('drawer-backdrop').classList.remove('hidden');
   $('detail-drawer').classList.remove('hidden');
+
+  // Lazy-load banner screenshot for Detail Drawer
+  (async () => {
+    await loadThumbnailsForCards([m.id]);
+    const url = clientThumbCache.get(m.id);
+    if (url && uiState.openDetailId === m.id) {
+      const wrap = $('detail-banner-wrap');
+      const img = $('detail-banner-img');
+      if (wrap && img) {
+        img.onload = () => wrap.classList.remove('hidden');
+        img.onerror = () => wrap.classList.add('hidden');
+        img.src = url;
+      }
+    }
+  })();
 }
 
 function closeDetail() {
@@ -779,7 +880,7 @@ function renderProfiles(profiles) {
           ${isActive ? `<span class="pill installed">Active</span>` : ''}
         </div>
         <div class="profile-stats">
-          <span>${p.explicitCount ?? (p.mods || []).length} mods (${p.modCount ?? (p.mods || []).length} total)</span>
+          <span>${p.explicitCount ?? (p.mods || []).length} mod${(p.explicitCount ?? (p.mods || []).length) === 1 ? '' : 's'}</span>
           <span>${fmtBytes(p.totalSize)}</span>
           <span>KSP ${esc(p.kspVersion || '1.12.5')}</span>
         </div>
@@ -1241,7 +1342,7 @@ async function openSubmitModpackModal() {
       <input class="form-input" id="sub-desc-in" type="text" value="${esc(validProfs[0].description || '')}" placeholder="Tell people what makes this modpack awesome..." />
     </div>
     <div class="modal-note">
-      Clicking <strong>Submit on GitHub</strong> opens a pre-filled submission on <code>${esc(uiState.modpacksRepo)}</code> containing only safe CKAN mod IDs. Once approved (labeled <code>modpack-approved</code>), it automatically appears in every Orbit user's Modpacks Hub!
+      <strong>2 quick steps:</strong> Click <strong>Submit on GitHub</strong>, then click the green <strong>Create</strong> button on GitHub. Once approved (labeled <code>modpack-approved</code>), it goes live in every Orbit user's Modpacks Hub!
     </div>
   `;
   $('modal-footer').innerHTML = `
@@ -1290,10 +1391,24 @@ async function fetchSettingsView() {
   updateHeaderBar();
 
   const isInstant = s.switchMode === 'instant';
+  const curTheme = currentThemeId || s.theme || 'orbital';
   const container = $('mod-container');
   container.className = 'settings-wrap';
 
   container.innerHTML = `
+    <section class="settings-card">
+      <h2>Appearance &amp; Color Presets</h2>
+      <p class="settings-sub">Personalize Orbit's color palette — changes apply instantly.</p>
+      <div class="theme-grid" id="theme-grid">
+        ${UI_THEMES.map(t => `
+          <button type="button" class="theme-card ${curTheme === t.id ? 'selected' : ''}" data-theme-pick="${t.id}">
+            <span class="theme-orb" style="background:${t.orb}"></span>
+            <span>${t.name}</span>
+          </button>
+        `).join('')}
+      </div>
+    </section>
+
     <section class="settings-card">
       <h2>Orbit App Updates</h2>
       <p class="settings-sub">Check GitHub Releases for newer versions of Orbit and update in one click.</p>
@@ -1319,11 +1434,11 @@ async function fetchSettingsView() {
       <div class="mode-grid">
         <button type="button" class="mode-option ${!isInstant ? 'selected' : ''}" id="mode-ckan">
           <div class="mode-head">
-            <span>Space-Saving (CKAN Diff)</span>
+            <span>Space-Saving</span>
             ${!isInstant ? `<span class="pill installed">Active</span>` : ''}
           </div>
-          <div class="mode-desc">Removes old mods and re-extracts new ones from CKAN's local zip cache. Uses zero extra SSD space, but large texture packs take ~15–30s to switch.</div>
-          <div class="mode-tag">0 extra disk space · ~15–30s switch</div>
+          <div class="mode-desc">Removes old mods and installs or extracts the target profile from Orbit's local cache. Uses zero extra disk space; switch speed depends on mod size and drive or download speed.</div>
+          <div class="mode-tag">0 extra disk space · Speed varies by mod size</div>
         </button>
 
         <button type="button" class="mode-option ${isInstant ? 'selected' : ''}" id="mode-instant">
@@ -1359,6 +1474,21 @@ async function fetchSettingsView() {
       </div>
     </section>
   `;
+
+  $('theme-grid').querySelectorAll('[data-theme-pick]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const theme = btn.dataset.themePick;
+      applyTheme(theme);
+      $('theme-grid').querySelectorAll('[data-theme-pick]').forEach(b => b.classList.toggle('selected', b === btn));
+      await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme }),
+      });
+      const label = UI_THEMES.find(t => t.id === theme)?.name || theme;
+      toast(`Theme changed to ${label}`, 'ok');
+    });
+  });
 
   $('btn-check-app-update').addEventListener('click', () => checkAppUpdateAndPrompt(true));
 
@@ -1402,7 +1532,7 @@ async function fetchSettingsView() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ switchMode: 'ckan' }),
     });
-    toast('Switched to Space-Saving (CKAN Diff) mode', 'ok');
+    toast('Switched to Space-Saving mode', 'ok');
     fetchSettingsView();
   });
 
@@ -1689,47 +1819,74 @@ function attachJobStream(jobId, title, onSuccess = null) {
   const startMs = Date.now();
   let realPct = 0;
   let displayPct = 8;
+  let dlSpeedBps = 0;
+  let dlEtaSec = null;
+  let dlDownloaded = 0;
+  let dlTotal = 0;
 
-  // Smooth perceived-progress ticker while CKAN boots / extracts
+  const renderActivityStats = () => {
+    const elapsedSec = (Date.now() - startMs) / 1000;
+    const parts = [];
+    if (realPct > 0) parts.push(`${realPct}%`);
+    if (dlSpeedBps > 0) parts.push(fmtSpeed(dlSpeedBps));
+    if (dlDownloaded > 0 && dlTotal > 0) parts.push(`${fmtBytes(dlDownloaded)} / ${fmtBytes(dlTotal)}`);
+    if (dlEtaSec !== null && dlEtaSec > 0) parts.push(`~${fmtDuration(dlEtaSec)} left`);
+    parts.push(fmtDuration(elapsedSec));
+    $('activity-pct').textContent = parts.join(' · ');
+  };
+
+  // Smooth perceived-progress ticker while engine boots / downloads / extracts
   const ticker = setInterval(() => {
-    const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
     if (realPct > displayPct) {
       displayPct = realPct;
     } else if (displayPct < 88) {
-      displayPct = Math.min(88, displayPct + (realPct === 0 ? 1.8 : 0.4));
+      displayPct = Math.min(88, displayPct + (realPct === 0 ? 1.8 : 0.35));
     }
     $('progress-fill').style.width = `${Math.round(displayPct)}%`;
-    $('activity-pct').textContent = realPct > 0 ? `${realPct}% · ${elapsed}s` : `${elapsed}s`;
-  }, 220);
+    renderActivityStats();
+  }, 250);
 
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
   es.addEventListener('log', e => {
     const line = JSON.parse(e.data).line;
     log.textContent += line + '\n';
     log.scrollTop = log.scrollHeight;
-    // Surface human-friendly stage text directly in the bar title!
-    if (/^Removing /i.test(line)) $('activity-title').textContent = `${title} — ${line.replace(/\.\.\.$/, '')}`;
-    else if (/^Installing /i.test(line)) $('activity-title').textContent = `${title} — ${line.replace(/\.\.\.$/, '')}`;
-    else if (/^Downloading /i.test(line)) $('activity-title').textContent = `${title} — Downloading...`;
-    else if (/^Committing /i.test(line)) $('activity-title').textContent = `${title} — Finalizing GameData...`;
+    if (/^Removing /i.test(line)) {
+      dlSpeedBps = 0; dlEtaSec = null; dlDownloaded = 0; dlTotal = 0;
+      $('activity-title').textContent = `${title} — ${line.replace(/\.\.\.$/, '')}`;
+    } else if (/^Installing /i.test(line)) {
+      dlSpeedBps = 0; dlEtaSec = null; dlDownloaded = 0; dlTotal = 0;
+      $('activity-title').textContent = `${title} — ${line.replace(/\.\.\.$/, '')}`;
+    } else if (/^Downloading /i.test(line)) {
+      $('activity-title').textContent = `${title} — ${line.replace(/\.\.\.$/, '')}`;
+    } else if (/^Committing /i.test(line)) {
+      dlSpeedBps = 0; dlEtaSec = null; dlDownloaded = 0; dlTotal = 0;
+      $('activity-title').textContent = `${title} — Finalizing GameData...`;
+    }
   });
   es.addEventListener('progress', e => {
-    const { progress } = JSON.parse(e.data);
-    realPct = Math.max(realPct, progress);
+    const d = JSON.parse(e.data);
+    realPct = Math.max(realPct, d.progress || 0);
+    if (d.speedBps) dlSpeedBps = d.speedBps;
+    if (d.etaSec !== undefined) dlEtaSec = d.etaSec;
+    if (d.downloadedBytes) dlDownloaded = d.downloadedBytes;
+    if (d.totalBytes) dlTotal = d.totalBytes;
+    renderActivityStats();
   });
   es.addEventListener('done', async e => {
     clearInterval(ticker);
     es.close();
     const { status, exitCode } = JSON.parse(e.data);
-    const totalSec = ((Date.now() - startMs) / 1000).toFixed(1);
+    const totalSec = (Date.now() - startMs) / 1000;
+    const totalStr = fmtDuration(totalSec, true);
     uiState.busy = false;
     closeBtn.classList.remove('hidden');
     $('activity-title').textContent = title;
     if (status === 'done') {
       spinner.className = 'spinner done';
-      $('activity-pct').textContent = `Done in ${totalSec}s`;
+      $('activity-pct').textContent = `Done in ${totalStr}`;
       $('progress-fill').style.width = '100%';
-      toast(`${title} — done in ${totalSec}s!`, 'ok');
+      toast(`${title} — done in ${totalStr}!`, 'ok');
     } else {
       spinner.className = 'spinner error';
       $('activity-pct').textContent = `Exit ${exitCode}`;
@@ -1798,6 +1955,85 @@ function openAppUpdateModal(info) {
   $('modal-backdrop').classList.remove('hidden');
 }
 
+async function openFirstBootSetupModal() {
+  let settings = { freeBytes: 0, gameDataSize: 0, switchMode: 'ckan', theme: currentThemeId };
+  try {
+    const r = await fetch('/api/settings');
+    if (r.ok) settings = await r.json();
+  } catch {}
+
+  let chosenTheme = currentThemeId || settings.theme || 'orbital';
+  let chosenMode = settings.switchMode || 'ckan';
+
+  const renderBody = () => {
+    $('modal-icon').textContent = '✦';
+    $('modal-title').textContent = 'Welcome to Orbit';
+    $('modal-sub').textContent = 'Quick 10-second setup — you can change these anytime in Settings.';
+    $('modal-body').innerHTML = `
+      <div class="form-field">
+        <label>Choose Your Color Theme</label>
+        <div class="theme-grid" id="onboard-themes">
+          ${UI_THEMES.map(t => `
+            <button type="button" class="theme-card ${chosenTheme === t.id ? 'selected' : ''}" data-ob-theme="${t.id}">
+              <span class="theme-orb" style="background:${t.orb}"></span>
+              <span>${t.name}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="form-field" style="margin-top:6px;">
+        <label>Profile Switching Mode</label>
+        <div class="mode-grid" style="grid-template-columns:1fr 1fr;">
+          <button type="button" class="mode-option ${chosenMode === 'ckan' ? 'selected' : ''}" id="ob-mode-ckan">
+            <div class="mode-head"><span>Space-Saving</span></div>
+            <div class="mode-desc">Uses 0 extra SSD space. Extracts mods from local cache on switch.</div>
+          </button>
+          <button type="button" class="mode-option ${chosenMode === 'instant' ? 'selected' : ''}" id="ob-mode-instant">
+            <div class="mode-head"><span>⚡ Instant Swap</span></div>
+            <div class="mode-desc">Switches in &lt; 0.1s via folder swap. Uses extra SSD space per cached profile.</div>
+          </button>
+        </div>
+      </div>
+
+      ${chosenMode === 'instant' ? `
+        <div class="conflict-item" style="border-color:rgba(251,191,36,0.45)">
+          <div><strong>Heads up on disk space</strong></div>
+          <div class="conflict-reason">Instant Swap keeps each switched profile's mod folders on disk (you currently have <strong>${fmtBytes(settings.freeBytes)}</strong> free on your KSP drive).</div>
+        </div>
+      ` : ''}
+    `;
+
+    $('modal-footer').innerHTML = `
+      <button class="btn primary" id="ob-finish">Get Started →</button>
+    `;
+
+    $('onboard-themes').querySelectorAll('[data-ob-theme]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        chosenTheme = btn.dataset.obTheme;
+        applyTheme(chosenTheme);
+        renderBody();
+      });
+    });
+    $('ob-mode-ckan').addEventListener('click', () => { chosenMode = 'ckan'; renderBody(); });
+    $('ob-mode-instant').addEventListener('click', () => { chosenMode = 'instant'; renderBody(); });
+    $('ob-finish').addEventListener('click', async () => {
+      closeModal();
+      await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme: chosenTheme, switchMode: chosenMode, setupCompleted: true }),
+      });
+      await fetchStatus();
+      if (uiState.view === 'dashboard') loadDashboard();
+      toast('Orbit is ready for launch!', 'ok');
+    });
+  };
+
+  renderBody();
+  $('modal-backdrop').classList.remove('hidden');
+}
+
 // ---------- Event Wiring ----------
 
 function init() {
@@ -1816,38 +2052,33 @@ function init() {
     e.stopPropagation();
     openTopProfileMenu();
   });
-  document.addEventListener('click', () => $('top-profile-menu').classList.add('hidden'));
-
-  // Dashboard category tabs
-  document.querySelectorAll('#dash-cats .cat-tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('#dash-cats .cat-tab').forEach(t => t.classList.remove('active'));
-      tab.classList.add('active');
-      loadDashShelf(tab.dataset.dashTag);
-    });
+  document.addEventListener('click', () => {
+    $('top-profile-menu').classList.add('hidden');
+    $('sort-menu')?.classList.add('hidden');
+    $('sort-dropdown')?.classList.remove('open');
   });
 
-  // Dashboard quick buttons & shelf scroll
+  // Mission Control quick buttons
   document.querySelectorAll('[data-jump-view]').forEach(btn => {
     btn.addEventListener('click', () => switchView(btn.dataset.jumpView));
   });
-  $('dash-manage-profiles').addEventListener('click', () => switchView('profiles'));
-  $('dash-browse-store').addEventListener('click', () => switchView('browse', { tag: 'all' }));
-  $('shelf-prev').addEventListener('click', () => { $('dash-shelf').scrollLeft -= 560; });
-  $('shelf-next').addEventListener('click', () => { $('dash-shelf').scrollLeft += 560; });
-  $('shelf-random').addEventListener('click', () => {
-    if (!uiState.shelfMods.length) return;
-    const pick = uiState.shelfMods[Math.floor(Math.random() * uiState.shelfMods.length)];
-    openModDetail(pick.id);
+  $('mc-launch-btn').addEventListener('click', async () => {
+    await fetch('/api/launch-ksp', { method: 'POST' });
+    toast('Launching Kerbal Space Program...', 'ok');
+    setTimeout(fetchStatus, 1500);
   });
-
-  // Auto-rotate hero featured mod gently every 9s when on dashboard
-  setInterval(() => {
-    if (uiState.view === 'dashboard' && uiState.featuredMods.length > 1 && !uiState.openDetailId) {
-      uiState.featuredIdx = (uiState.featuredIdx + 1) % uiState.featuredMods.length;
-      renderHero();
-    }
-  }, 9000);
+  $('mc-kill-btn').addEventListener('click', async () => {
+    await fetch('/api/kill-ksp', { method: 'POST' });
+    toast('Terminated Kerbal Space Program (KSP_x64.exe)', 'ok');
+    fetchStatus();
+  });
+  $('mc-view-mods').addEventListener('click', () => switchView('installed'));
+  $('mc-browse-store').addEventListener('click', () => switchView('browse', { tag: 'all' }));
+  $('mc-manage-profiles').addEventListener('click', () => switchView('profiles'));
+  $('mc-all-modpacks').addEventListener('click', () => switchView('modpacks'));
+  $('mc-open-settings').addEventListener('click', () => switchView('settings'));
+  $('mc-sync-btn').addEventListener('click', () => runCkanAction('update'));
+  $('mc-check-app-btn').addEventListener('click', () => checkAppUpdateAndPrompt(true));
 
   // Store/Library category ribbon
   document.querySelectorAll('#category-ribbon .cat-tab').forEach(tab => {
@@ -1893,7 +2124,27 @@ function init() {
   // Controls
   $('toggle-compat').addEventListener('change', e => { uiState.compatible = e.target.checked; uiState.page = 1; fetchMods(); });
   $('toggle-auto').addEventListener('change', e => { uiState.showAuto = e.target.checked; uiState.page = 1; fetchMods(); });
-  $('sort-select').addEventListener('change', e => { uiState.sort = e.target.value; uiState.page = 1; fetchMods(); });
+
+  // Custom Glassmorphic Sort Dropdown
+  $('sort-trigger').addEventListener('click', e => {
+    e.stopPropagation();
+    const menu = $('sort-menu');
+    const willOpen = menu.classList.contains('hidden');
+    menu.classList.toggle('hidden', !willOpen);
+    $('sort-dropdown').classList.toggle('open', willOpen);
+  });
+  $('sort-menu').querySelectorAll('.dropdown-option').forEach(opt => {
+    opt.addEventListener('click', e => {
+      e.stopPropagation();
+      uiState.sort = opt.dataset.sort;
+      $('sort-label').textContent = opt.querySelector('span').textContent;
+      $('sort-menu').querySelectorAll('.dropdown-option').forEach(o => o.classList.toggle('active', o === opt));
+      $('sort-menu').classList.add('hidden');
+      $('sort-dropdown').classList.remove('open');
+      uiState.page = 1;
+      fetchMods();
+    });
+  });
   $('layout-grid').addEventListener('click', () => { uiState.layout = 'grid'; $('layout-grid').classList.add('active'); $('layout-list').classList.remove('active'); fetchMods(); });
   $('layout-list').addEventListener('click', () => { uiState.layout = 'list'; $('layout-list').classList.add('active'); $('layout-grid').classList.remove('active'); fetchMods(); });
 
@@ -1967,9 +2218,54 @@ function init() {
     if (latestAppUpdateInfo) openAppUpdateModal(latestAppUpdateInfo);
   });
 
-  // Boot into Dashboard + Auto-sync catalog + check Orbit GitHub releases on every launch!
+  // Global cursor-tracking spotlight sheen + 3D perspective tilt on cards
+  let activeTiltCard = null;
+  const resetTilt = card => {
+    if (!card) return;
+    card.classList.remove('tilting');
+    card.style.removeProperty('--rx');
+    card.style.removeProperty('--ry');
+  };
+
+  document.addEventListener('pointermove', e => {
+    const card = e.target.closest('.mod-card, .profile-card, .mc-pack-card, .dock-card, .telem-box');
+    if (activeTiltCard && activeTiltCard !== card) {
+      resetTilt(activeTiltCard);
+      activeTiltCard = null;
+    }
+    if (!card) return;
+
+    const rect = card.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    card.style.setProperty('--mx', `${x}px`);
+    card.style.setProperty('--my', `${y}px`);
+
+    if (!card.classList.contains('telem-box') && !card.closest('.list-mode')) {
+      const nx = (x / rect.width) * 2 - 1;  // -1 (left) .. +1 (right)
+      const ny = (y / rect.height) * 2 - 1; // -1 (top)  .. +1 (bottom)
+      const maxDeg = 4.5;
+      // Top-left cursor -> top tilts in (+rx) and left tilts in (-ry)
+      const rx = (-ny * maxDeg).toFixed(2);
+      const ry = (nx * maxDeg).toFixed(2);
+      card.style.setProperty('--rx', `${rx}deg`);
+      card.style.setProperty('--ry', `${ry}deg`);
+      card.classList.add('tilting');
+      activeTiltCard = card;
+    }
+  }, { passive: true });
+
+  document.addEventListener('pointerleave', () => {
+    resetTilt(activeTiltCard);
+    activeTiltCard = null;
+  });
+
+  // Boot into Mission Control + First-Boot Setup + Auto-sync catalog + check Orbit releases!
   fetchStatus().then(s => {
     switchView('dashboard');
+    if (!s.setupCompleted) {
+      setTimeout(() => openFirstBootSetupModal(), 350);
+    }
     setTimeout(() => checkAppUpdateAndPrompt(false), 2500);
     if (!s.totalCount) {
       // Brand-new PC / empty catalog: visible first-time sync
