@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orbit — KSP Mod Manager</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d101b'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%2338bdf8'/%3E%3Cellipse cx='16' cy='16' rx='12' ry='5.5' transform='rotate(-28 16 16)' fill='none' stroke='%2393a8ff' stroke-width='2'/%3E%3Ccircle cx='25.5' cy='11' r='2.2' fill='%23fbbf24'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <div class="window-frame" id="window-frame">
+    <!-- Top Utility Bar -->
+    <header class="titlebar">
+      <div class="titlebar-left">
+        <div class="profile-dropdown-wrap">
+          <button class="profile-switcher" id="top-profile-btn" title="Switch modpack profile">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+            <span id="top-profile-name">Custom Setup</span>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div class="profile-menu hidden" id="top-profile-menu"></div>
+        </div>
+      </div>
+
+      <div class="titlebar-right">
+        <button class="top-pill kill-pill hidden" id="btn-kill-ksp" title="Force close Kerbal Space Program (KSP_x64.exe)">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+          <span>Kill KSP</span>
+        </button>
+        <button class="top-pill ghost-pill" id="btn-refresh" title="Refresh CKAN repository metadata">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M3 21v-5h5"/><path d="M21 3v5h-5"/></svg>
+          <span>Sync Repo</span>
+        </button>
+        <button class="top-pill launch-pill" id="btn-launch">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+          <span>Launch modded</span>
+          <span class="launch-count" id="launch-mod-count">0 mods</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Middle Shell: Sidebar + Main -->
+    <div class="app-shell">
+      <!-- Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <div class="brand">
+          <div class="brand-icon">
+            <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
+              <circle cx="16" cy="16" r="5" fill="#7dd3fc"/>
+              <ellipse cx="16" cy="16" rx="12" ry="5.5" transform="rotate(-28 16 16)" stroke="#a5b4fc" stroke-width="2"/>
+              <circle cx="25.5" cy="11" r="2.2" fill="#fbbf24"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-title">Orbit</div>
+            <div class="brand-sub">KSP Mod Manager v2.0</div>
+          </div>
+        </div>
+
+        <nav class="nav-group">
+          <div class="nav-label">General</div>
+          <button class="nav-item active" data-view="dashboard" title="Dashboard">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+            <span class="nav-text">Dashboard</span>
+          </button>
+          <button class="nav-item" data-view="profiles" title="Profiles">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+            <span class="nav-text">Profiles</span>
+            <span class="badge muted" id="badge-profiles">0</span>
+          </button>
+          <button class="nav-item" data-view="settings" title="Settings">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span class="nav-text">Settings</span>
+          </button>
+        </nav>
+
+        <nav class="nav-group">
+          <div class="nav-label">Mods</div>
+          <button class="nav-item" data-view="installed" title="Mods Library">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+            <span class="nav-text">Mods Library</span>
+            <span class="badge" id="badge-installed">0</span>
+          </button>
+          <button class="nav-item" data-view="browse" title="Mods Store">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+            <span class="nav-text">Mods Store</span>
+            <span class="badge muted" id="badge-compatible">0</span>
+          </button>
+          <button class="nav-item" data-view="updates" title="Updates">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M3 21v-5h5"/><path d="M21 3v5h-5"/></svg>
+            <span class="nav-text">Updates</span>
+            <span class="badge amber" id="badge-updates">0</span>
+          </button>
+        </nav>
+
+        <nav class="nav-group">
+          <div class="nav-label">Tools</div>
+          <button class="nav-item" data-view="files" title="GameData Folder">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span class="nav-text">GameData Folder</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-spacer"></div>
+
+        <button class="collapse-btn" id="btn-collapse" title="Collapse sidebar">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="5" x2="5" y2="19"/><polyline points="15 18 9 12 15 6"/></svg>
+          <span class="nav-text">Collapse menu</span>
+        </button>
+      </aside>
+
+      <!-- Main Workspace -->
+      <main class="main">
+        <!-- Search / Filter Bar (hidden on Dashboard) -->
+        <header class="topbar hidden" id="main-topbar">
+          <div class="search-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+            <input type="text" id="search-input" placeholder="Search mods by name, author, or tag..." autocomplete="off" />
+            <kbd class="kbd">/</kbd>
+            <button class="clear-btn hidden" id="search-clear" title="Clear search">×</button>
+          </div>
+
+          <div class="controls">
+            <label class="toggle-chip" id="toggle-compat-wrap" style="display:none">
+              <input type="checkbox" id="toggle-compat" checked />
+              <span>Compatible only</span>
+            </label>
+            <label class="toggle-chip" id="toggle-auto-wrap">
+              <input type="checkbox" id="toggle-auto" checked />
+              <span>Dependencies</span>
+            </label>
+
+            <select id="sort-select" class="select">
+              <option value="downloads">Most Downloaded</option>
+              <option value="updated">Recently Updated</option>
+              <option value="name">Name (A–Z)</option>
+              <option value="size-desc">Largest First</option>
+              <option value="size-asc">Smallest First</option>
+            </select>
+
+            <div class="segmented" title="Layout">
+              <button class="seg-btn active" id="layout-grid" aria-label="Grid view">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              </button>
+              <button class="seg-btn" id="layout-list" aria-label="List view">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <!-- Category Ribbon (shown in Store & Library) -->
+        <div class="category-ribbon hidden" id="category-ribbon">
+          <button class="cat-tab active" data-tag="all">All</button>
+          <button class="cat-tab" data-tag="graphics">Graphics</button>
+          <button class="cat-tab" data-tag="parts">Parts</button>
+          <button class="cat-tab" data-tag="plugin">Plugin</button>
+          <button class="cat-tab" data-tag="config">Config</button>
+          <button class="cat-tab" data-tag="career">Career</button>
+          <button class="cat-tab" data-tag="science">Science</button>
+          <button class="cat-tab" data-tag="physics">Physics</button>
+          <button class="cat-tab" data-tag="sound">Sound</button>
+          <button class="cat-tab" data-tag="information">Info</button>
+          <button class="cat-tab" data-tag="planet-pack">Planets</button>
+        </div>
+
+        <!-- Section Bar (hidden on Dashboard) -->
+        <div class="section-bar hidden" id="section-bar">
+          <div class="section-title-wrap">
+            <h1 id="view-title">Mods Library</h1>
+            <span class="result-count" id="result-count">Loading...</span>
+          </div>
+          <div class="section-actions">
+            <button class="btn secondary hidden" id="btn-open-explorer">Open in File Explorer ↗</button>
+            <button class="btn primary hidden" id="btn-save-profile">+ Save Current Setup</button>
+            <button class="btn secondary hidden" id="btn-clean-slate">✦ New Clean Slate</button>
+            <button class="btn secondary hidden" id="btn-import-profile">Import .ckan</button>
+            <input type="file" id="import-file-input" accept=".ckan,.json" class="hidden" />
+            <button class="btn primary hidden" id="btn-upgrade-all">Upgrade All</button>
+            <button class="btn primary hidden" id="btn-apply-queue">
+              <span id="queue-label">Apply Queue</span>
+            </button>
+            <button class="btn ghost hidden" id="btn-clear-queue">Clear</button>
+          </div>
+        </div>
+
+        <!-- Scrollable Content -->
+        <div class="content-scroll" id="content-scroll">
+          <!-- Dashboard View -->
+          <section class="dashboard-view" id="dashboard-view">
+            <div class="dash-header">
+              <h1>Dashboard</h1>
+              <p>Discover featured, trending, and installed mods for Kerbal Space Program</p>
+            </div>
+
+            <!-- Hero Featured Mod Card -->
+            <div class="hero-card" id="hero-card">
+              <div class="hero-bg"></div>
+              <div class="hero-scrim"></div>
+              <div class="hero-content">
+                <div class="hero-kicker">
+                  <span>✦ FEATURED KSP MOD</span>
+                  <div class="hero-dots" id="hero-dots"></div>
+                </div>
+                <h2 class="hero-title" id="hero-title">Parallax Continued</h2>
+                <div class="hero-author" id="hero-author">By Linx</div>
+                <p class="hero-desc" id="hero-desc">Overhauls planet shaders and adds lush 3D grass, forests, rocks, and surface clutter across the Kerbol system.</p>
+                <div class="hero-footer">
+                  <div class="hero-meta" id="hero-meta">
+                    <span class="hero-tag">GRAPHICS</span>
+                    <span class="hero-stat">↓ 2.2M</span>
+                  </div>
+                  <button class="hero-cta" id="hero-view-btn">View Mod →</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Dashboard Category Tabs -->
+            <div class="dash-cats" id="dash-cats">
+              <button class="cat-tab active" data-dash-tag="graphics">Graphics</button>
+              <button class="cat-tab" data-dash-tag="parts">Parts</button>
+              <button class="cat-tab" data-dash-tag="plugin">Plugins</button>
+              <button class="cat-tab" data-dash-tag="career">Career</button>
+              <button class="cat-tab" data-dash-tag="science">Science</button>
+              <button class="cat-tab" data-dash-tag="physics">Physics</button>
+              <button class="cat-tab" data-dash-tag="sound">Sound</button>
+              <button class="cat-tab" data-dash-tag="planet-pack">Planet Packs</button>
+              <button class="cat-tab" data-dash-tag="config">Configs</button>
+            </div>
+
+            <!-- Stats Strip + Quick Actions -->
+            <div class="stats-strip">
+              <div class="stats-group">
+                <button class="stat-tile" data-jump-view="installed">
+                  <div class="stat-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                  </div>
+                  <div>
+                    <div class="stat-label">INSTALLED</div>
+                    <div class="stat-value" id="stat-installed">0</div>
+                  </div>
+                </button>
+                <button class="stat-tile" data-jump-view="updates">
+                  <div class="stat-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/></svg>
+                  </div>
+                  <div>
+                    <div class="stat-label">UPDATES</div>
+                    <div class="stat-value" id="stat-updates">0</div>
+                  </div>
+                </button>
+                <button class="stat-tile" data-jump-view="profiles">
+                  <div class="stat-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/></svg>
+                  </div>
+                  <div>
+                    <div class="stat-label">PROFILES</div>
+                    <div class="stat-value" id="stat-profiles">0</div>
+                  </div>
+                </button>
+              </div>
+
+              <div class="stats-actions">
+                <button class="btn secondary" id="dash-manage-profiles">Manage Profiles</button>
+                <button class="btn accent-solid" id="dash-browse-store">Browse Store →</button>
+              </div>
+            </div>
+
+            <!-- Popular Mods Shelf -->
+            <div class="shelf-head">
+              <div class="shelf-title">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                <span>Popular in <em id="shelf-cat-name">Graphics</em></span>
+              </div>
+              <div class="shelf-controls">
+                <button class="icon-btn small" id="shelf-prev" title="Scroll left">‹</button>
+                <button class="icon-btn small" id="shelf-next" title="Scroll right">›</button>
+                <button class="btn ghost sm" id="shelf-random" title="Open a random top mod">🎲 Random</button>
+              </div>
+            </div>
+            <div class="shelf-row" id="dash-shelf"></div>
+          </section>
+
+          <!-- Standard Views (Library / Store / Updates / Profiles) -->
+          <div id="list-view-wrap" class="hidden">
+            <div class="pagination pagination-top hidden" id="pagination-top"></div>
+            <div class="mod-grid" id="mod-container"></div>
+            <div class="pagination hidden" id="pagination-bottom"></div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="status-label">Status:</span>
+        <span class="status-pill ok">
+          <span class="status-dot"></span>
+          <span id="status-instance">KSP 1.12.5 Connected</span>
+        </span>
+        <span class="status-sep">·</span>
+        <span id="gamedata-size">GameData: —</span>
+      </div>
+      <div class="status-right">
+        <button class="status-link" id="status-check-updates">↻ Check for Updates</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Detail Slide-Over Drawer -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="detail-drawer">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-badges" id="detail-badges"></div>
+        <h2 id="detail-name">Mod Name</h2>
+        <div class="drawer-author" id="detail-author">by Author</div>
+      </div>
+      <button class="icon-btn" id="drawer-close" title="Close">✕</button>
+    </div>
+    <div class="drawer-body" id="detail-body"></div>
+    <div class="drawer-footer" id="detail-footer"></div>
+  </aside>
+
+  <!-- Live Activity / Console Panel -->
+  <div class="activity-bar hidden" id="activity-bar">
+    <div class="activity-header" id="activity-toggle">
+      <div class="activity-left">
+        <span class="spinner" id="activity-spinner"></span>
+        <span class="activity-title" id="activity-title">Running CKAN...</span>
+        <span class="activity-pct" id="activity-pct">0%</span>
+      </div>
+      <div class="activity-right">
+        <span class="activity-hint" id="activity-expand-label">Show Log ▲</span>
+        <button class="icon-btn small hidden" id="activity-close" title="Dismiss">✕</button>
+      </div>
+    </div>
+    <div class="progress-track">
+      <div class="progress-fill" id="progress-fill" style="width:0%"></div>
+    </div>
+    <pre class="activity-log hidden" id="activity-log"></pre>
+  </div>
+
+  <!-- Conflict / Alert / Profile Modal -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <div class="modal-icon" id="modal-icon">⚠</div>
+        <div>
+          <h3 id="modal-title">Notice</h3>
+          <p class="modal-sub" id="modal-sub"></p>
+        </div>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
