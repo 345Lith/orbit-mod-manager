@@ -1077,22 +1077,33 @@ const server = http.createServer(async (req, res) => {
           out.on('error', reject);
           out.end();
         });
-        onLog(`Downloaded update (${(received / (1024 * 1024)).toFixed(1)} MB). Applying silently & relaunching Orbit...`);
+        onLog(`Downloaded update (${(received / (1024 * 1024)).toFixed(1)} MB). Closing Orbit, applying update silently, and relaunching...`);
         onProgress(100);
-        // Run NSIS installer silently (/S) after Orbit exits, then automatically relaunch Orbit.exe!
+        // Write a clean helper script to %TEMP% so there are zero quoting issues,
+        // wait until all Orbit processes exit (unlocking files), run NSIS silently into the exact install folder, then relaunch!
         const currentExe = process.execPath;
-        const psScript = [
+        const installDir = path.dirname(currentExe);
+        const scriptPath = path.join(os.tmpdir(), 'orbit-updater.ps1');
+        const psLines = [
           'Start-Sleep -Milliseconds 800',
-          `$p = Start-Process -FilePath '${destPath.replace(/'/g, "''")}' -ArgumentList '/S' -PassThru -Wait`,
-          `if (Test-Path '${currentExe.replace(/'/g, "''")}') { Start-Process -FilePath '${currentExe.replace(/'/g, "''")}' }`,
-          `Remove-Item -LiteralPath '${destPath.replace(/'/g, "''")}' -Force -ErrorAction SilentlyContinue`,
-        ].join('; ');
-        spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+          'Get-Process -Name "Orbit" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
+          'Start-Sleep -Seconds 1',
+          `$installer = '${destPath.replace(/'/g, "''")}'`,
+          `$installDir = '${installDir.replace(/'/g, "''")}'`,
+          `$exe = '${currentExe.replace(/'/g, "''")}'`,
+          'Start-Process -FilePath $installer -ArgumentList ("/S /D=" + $installDir) -Wait',
+          'Start-Sleep -Milliseconds 600',
+          'if (Test-Path $exe) { Start-Process -FilePath $exe }',
+          'Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue',
+          'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue',
+        ];
+        fs.writeFileSync(scriptPath, psLines.join('\r\n'), 'utf8');
+        spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
         }).unref();
-        setTimeout(() => { process.exit(0); }, 600);
+        setTimeout(() => { process.exit(0); }, 400);
       });
       return sendJson(res, 200, { jobId: job.id, title: job.title });
     } catch (e) {
