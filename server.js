@@ -4,6 +4,7 @@ const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
 const engine = require('./orbit-engine');
+const tools = require('./orbit-tools');
 const pkg = require('./package.json');
 
 const APP_VERSION = pkg.version || '2.0.0';
@@ -416,13 +417,17 @@ function loadCkanData(forceRepoReload = false) {
     const reg = engine.readOrbitRegistry(kspPath);
     const inst = reg.installed_modules || {};
     for (const [id, info] of Object.entries(inst)) {
+      const filesArr = Array.isArray(info.installed_files)
+        ? info.installed_files
+        : (info.installed_files ? Object.keys(info.installed_files) : []);
       installedMap.set(id, {
         version: info.version || info.source_module?.version || '',
         install_time: info.install_time || null,
         auto_installed: Boolean(info.auto_installed),
-        installed_files_count: Array.isArray(info.installed_files)
-          ? info.installed_files.length
-          : (info.installed_files ? Object.keys(info.installed_files).length : 0),
+        disabled: Boolean(info.disabled),
+        pinned: Boolean(info.pinned),
+        installed_files_count: filesArr.length,
+        mod_folder: engine.getModPrimaryFolder(filesArr),
         source_module: info.source_module || null,
       });
     }
@@ -526,6 +531,9 @@ function loadCkanData(forceRepoReload = false) {
       installedVersion: inst ? inst.version : null,
       installed,
       autoInstalled: inst ? inst.auto_installed : false,
+      disabled: inst ? inst.disabled : false,
+      pinned: inst ? inst.pinned : false,
+      modFolder: inst ? inst.mod_folder : '',
       installTime: inst ? inst.install_time : null,
       installedFilesCount: inst ? inst.installed_files_count : 0,
       hasUpdate,
@@ -640,13 +648,16 @@ function startOrbitJob(title, runnerFn, forceRepoReloadOnFinish = false) {
   }
 
   const id = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const abortController = new AbortController();
   const job = {
     id,
     title,
     status: 'running',
     progress: 0,
     logs: [],
+    queue: [],
     clients: new Set(),
+    abortController,
     startedAt: Date.now(),
     finishedAt: null,
     exitCode: null,
@@ -667,6 +678,11 @@ function startOrbitJob(title, runnerFn, forceRepoReloadOnFinish = false) {
     job.logs.push(text);
     if (job.logs.length > 600) job.logs.shift();
     pushEvent('log', { line: text });
+  };
+
+  const onQueueUpdate = items => {
+    job.queue = Array.isArray(items) ? items : [];
+    pushEvent('queue', { items: job.queue });
   };
 
   const onProgress = (pct, stats = null) => {
@@ -696,11 +712,12 @@ function startOrbitJob(title, runnerFn, forceRepoReloadOnFinish = false) {
   };
 
   Promise.resolve()
-    .then(() => runnerFn({ onLog, onProgress }))
+    .then(() => runnerFn({ onLog, onProgress, onQueueUpdate, signal: abortController.signal }))
     .then(() => finishJob('done', 0))
     .catch(err => {
-      onLog(`Error: ${err?.message || err}`);
-      finishJob('error', 1);
+      const cancelled = abortController.signal.aborted || /cancelled/i.test(err?.message || '');
+      onLog(cancelled ? 'Cancelled by user.' : `Error: ${err?.message || err}`);
+      finishJob(cancelled ? 'cancelled' : 'error', cancelled ? 2 : 1);
     });
 
   return job;
@@ -780,10 +797,24 @@ function saveProfileFile(profile) {
 const STOCK_GAMEDATA_KEEP = new Set(['squad', 'squadexpansion']);
 
 function readOrbitSettings() {
-  const defaults = { switchMode: 'ckan', theme: 'orbital', setupCompleted: false };
+  const defaults = {
+    switchMode: 'ckan',
+    theme: 'orbital',
+    setupCompleted: false,
+    downloadConcurrency: 3,
+    isolateSaves: false,
+    autoBackupSaves: true,
+    launchArgs: { borderless: false, forceD3d11: false, customArgs: '' },
+    totalPlaytimeSec: 0,
+  };
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
-      return { ...defaults, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) };
+      const loaded = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+      return {
+        ...defaults,
+        ...loaded,
+        launchArgs: { ...defaults.launchArgs, ...(loaded.launchArgs || {}) },
+      };
     }
   } catch {}
   return defaults;
@@ -825,20 +856,41 @@ function getStashStats() {
 }
 
 let kspRunningCache = { value: false, checkedAt: 0 };
+let kspSessionStartMs = null;
+
 function isKspRunning(force = false) {
   const now = Date.now();
   if (!force && now - kspRunningCache.checkedAt < 1500) {
     return kspRunningCache.value;
   }
+  const prev = kspRunningCache.value;
+  let running = false;
   try {
     const { execSync } = require('child_process');
     const out = execSync('tasklist /FI "IMAGENAME eq KSP_x64.exe" /NH', { windowsHide: true, encoding: 'utf8' });
-    kspRunningCache = { value: out.toLowerCase().includes('ksp_x64.exe'), checkedAt: now };
-    return kspRunningCache.value;
-  } catch {
-    kspRunningCache = { value: false, checkedAt: now };
-    return false;
+    running = out.toLowerCase().includes('ksp_x64.exe');
+  } catch {}
+  kspRunningCache = { value: running, checkedAt: now };
+
+  // Playtime tracking across KSP sessions
+  if (running && !prev) {
+    kspSessionStartMs = now;
+  } else if (!running && prev && kspSessionStartMs) {
+    const deltaSec = Math.round((now - kspSessionStartMs) / 1000);
+    kspSessionStartMs = null;
+    if (deltaSec >= 5) {
+      try {
+        const s = readOrbitSettings();
+        writeOrbitSettings({ totalPlaytimeSec: (s.totalPlaytimeSec || 0) + deltaSec });
+        const matched = readAllProfiles().find(p => computeProfileDiff(p).isExactMatch);
+        if (matched) {
+          matched.playtimeSec = (matched.playtimeSec || 0) + deltaSec;
+          saveProfileFile(matched);
+        }
+      } catch {}
+    }
   }
+  return running;
 }
 
 function moveEntrySameDrive(src, dest) {
@@ -939,6 +991,10 @@ const server = http.createServer(async (req, res) => {
     const activeJob = activeJobId ? jobs.get(activeJobId) : null;
     const profiles = readAllProfiles();
     const matched = profiles.find(p => computeProfileDiff(p).isExactMatch);
+    const orbitSettings = readOrbitSettings();
+    const hw = tools.detectHardware(false);
+    const disabledCount = state.modsList.filter(m => m.installed && m.disabled).length;
+    const pinnedCount = state.modsList.filter(m => m.installed && m.pinned).length;
     return sendJson(res, 200, {
       appVersion: APP_VERSION,
       instanceName: state.instanceName,
@@ -947,18 +1003,26 @@ const server = http.createServer(async (req, res) => {
       compatVersions: state.compatVersions,
       installedCount: state.installedCount,
       explicitInstalledCount: state.explicitInstalledCount ?? state.installedCount,
+      disabledCount,
+      pinnedCount,
       updatesCount: state.updatesCount,
       compatibleCount: state.compatibleCount,
       totalCount: state.modsList.length,
       gameDataSize: state.gameDataSize,
       profilesCount: profiles.length,
       activeProfileName: matched ? matched.name : null,
-      switchMode: readOrbitSettings().switchMode,
-      theme: readOrbitSettings().theme || 'orbital',
-      setupCompleted: Boolean(readOrbitSettings().setupCompleted),
+      activeProfilePlaytimeSec: matched ? (matched.playtimeSec || 0) : (orbitSettings.totalPlaytimeSec || 0),
+      totalPlaytimeSec: orbitSettings.totalPlaytimeSec || 0,
+      switchMode: orbitSettings.switchMode,
+      theme: orbitSettings.theme || 'orbital',
+      setupCompleted: Boolean(orbitSettings.setupCompleted),
+      downloadConcurrency: orbitSettings.downloadConcurrency || 3,
+      isolateSaves: Boolean(orbitSettings.isolateSaves),
+      autoBackupSaves: orbitSettings.autoBackupSaves !== false,
+      hardware: hw,
       kspRunning: isKspRunning(),
       activeJob: activeJob && activeJob.status === 'running'
-        ? { id: activeJob.id, title: activeJob.title, progress: activeJob.progress }
+        ? { id: activeJob.id, title: activeJob.title, progress: activeJob.progress, queue: activeJob.queue }
         : null,
     });
   }
@@ -1018,6 +1082,9 @@ const server = http.createServer(async (req, res) => {
       installedVersion: m.installedVersion,
       installed: m.installed,
       autoInstalled: m.autoInstalled,
+      disabled: m.disabled,
+      pinned: m.pinned,
+      modFolder: m.modFolder,
       hasUpdate: m.hasUpdate,
       compatible: m.compatible,
       kspVersion: m.kspVersion,
@@ -1048,29 +1115,102 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // API: Single Mod Detail
-  if (req.method === 'GET' && pathname.startsWith('/api/mods/')) {
-    const id = decodeURIComponent(pathname.slice('/api/mods/'.length));
-    const mod = state.modsById.get(id);
-    if (!mod) return sendJson(res, 404, { error: 'Mod not found' });
+  // API: Bulk Enable / Disable Mods
+  if (req.method === 'POST' && pathname === '/api/mods/bulk-toggle') {
+    try {
+      const body = await readJsonBody(req);
+      const ids = Array.isArray(body.mods) ? body.mods : [];
+      const enabled = Boolean(body.enabled);
+      if (isKspRunning()) {
+        return sendJson(res, 409, { error: 'Please close Kerbal Space Program before toggling mods.' });
+      }
+      const results = [];
+      for (const id of ids) {
+        try {
+          results.push(engine.toggleModEnabled(id, enabled, state.kspPath));
+        } catch {}
+      }
+      loadCkanData(false);
+      return sendJson(res, 200, { ok: true, count: results.length, results });
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
+  }
 
-    const enrichRel = ids => ids.map(rid => {
-      const target = state.modsById.get(rid);
-      return {
-        id: rid,
-        name: target ? target.name : rid,
-        installed: target ? target.installed : false,
-        exists: Boolean(target),
-      };
-    });
+  // API: Single Mod Toggle / Pin / Detail
+  if (pathname.startsWith('/api/mods/')) {
+    const rest = pathname.slice('/api/mods/'.length);
+    const slashIdx = rest.lastIndexOf('/');
+    const sub = slashIdx > -1 ? rest.slice(slashIdx + 1) : '';
+    const modIdRaw = slashIdx > -1 ? rest.slice(0, slashIdx) : rest;
+    const id = decodeURIComponent(modIdRaw);
 
-    return sendJson(res, 200, {
-      ...mod,
-      dependsInfo: enrichRel(mod.depends),
-      recommendsInfo: enrichRel(mod.recommends),
-      suggestsInfo: enrichRel(mod.suggests),
-      conflictsInfo: enrichRel(mod.conflicts),
-    });
+    if (req.method === 'POST' && sub === 'toggle') {
+      try {
+        if (isKspRunning()) {
+          return sendJson(res, 409, { error: 'Please close Kerbal Space Program before toggling mods.' });
+        }
+        const body = await readJsonBody(req);
+        const result = engine.toggleModEnabled(id, Boolean(body.enabled), state.kspPath);
+        loadCkanData(false);
+        return sendJson(res, 200, { ok: true, ...result });
+      } catch (e) {
+        return sendJson(res, 400, { error: e.message });
+      }
+    }
+
+    if (req.method === 'POST' && sub === 'pin') {
+      try {
+        const body = await readJsonBody(req);
+        const result = engine.setModPinned(id, Boolean(body.pinned), state.kspPath);
+        loadCkanData(false);
+        return sendJson(res, 200, { ok: true, ...result });
+      } catch (e) {
+        return sendJson(res, 400, { error: e.message });
+      }
+    }
+
+    if (req.method === 'GET' && !sub) {
+      const mod = state.modsById.get(id);
+      if (!mod) return sendJson(res, 404, { error: 'Mod not found' });
+
+      const enrichRel = ids => ids.map(rid => {
+        const target = state.modsById.get(rid);
+        return {
+          id: rid,
+          name: target ? target.name : rid,
+          installed: target ? target.installed : false,
+          exists: Boolean(target),
+        };
+      });
+
+      // Reverse dependency lookup ("Required By")
+      const providesSet = new Set([mod.id, ...(mod.provides || [])]);
+      const requiredByInfo = [];
+      for (const other of state.modsList) {
+        if (other.id === mod.id) continue;
+        if ((other.depends || []).some(d => providesSet.has(d))) {
+          if (other.installed || requiredByInfo.length < 18) {
+            requiredByInfo.push({
+              id: other.id,
+              name: other.name,
+              installed: other.installed,
+              exists: true,
+            });
+          }
+        }
+      }
+      requiredByInfo.sort((a, b) => (b.installed - a.installed) || a.name.localeCompare(b.name));
+
+      return sendJson(res, 200, {
+        ...mod,
+        dependsInfo: enrichRel(mod.depends),
+        requiredByInfo: requiredByInfo.slice(0, 20),
+        recommendsInfo: enrichRel(mod.recommends),
+        suggestsInfo: enrichRel(mod.suggests),
+        conflictsInfo: enrichRel(mod.conflicts),
+      });
+    }
   }
 
   // API: Pre-flight Conflict Check
@@ -1246,6 +1386,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const { type, mods = [] } = body;
+      const concurrency = readOrbitSettings().downloadConcurrency || 3;
 
       let job;
       if (type === 'update') {
@@ -1253,19 +1394,19 @@ const server = http.createServer(async (req, res) => {
           engine.syncCatalog(DATA_DIR, onLog, onProgress), true);
       } else if (type === 'install') {
         if (!mods.length) return sendJson(res, 400, { error: 'No mods specified' });
-        job = startOrbitJob(`Installing ${mods.length} mod${mods.length > 1 ? 's' : ''}`, ({ onLog, onProgress }) =>
-          engine.runNativeInstall(mods, { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress }));
+        job = startOrbitJob(`Installing ${mods.length} mod${mods.length > 1 ? 's' : ''}`, ({ onLog, onProgress, onQueueUpdate, signal }) =>
+          engine.runNativeInstall(mods, { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress, onQueueUpdate, signal, concurrency }));
       } else if (type === 'remove') {
         if (!mods.length) return sendJson(res, 400, { error: 'No mods specified' });
         job = startOrbitJob(`Removing ${mods.length} mod${mods.length > 1 ? 's' : ''}`, ({ onLog, onProgress }) =>
           engine.runNativeRemove(mods, { kspPath: state.kspPath, modsById: state.modsById, onLog, onProgress }));
       } else if (type === 'upgrade') {
         if (!mods.length) return sendJson(res, 400, { error: 'No mods specified' });
-        job = startOrbitJob(`Upgrading ${mods.length} mod${mods.length > 1 ? 's' : ''}`, ({ onLog, onProgress }) =>
-          engine.runNativeUpgrade(mods, { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress }));
+        job = startOrbitJob(`Upgrading ${mods.length} mod${mods.length > 1 ? 's' : ''}`, ({ onLog, onProgress, onQueueUpdate, signal }) =>
+          engine.runNativeUpgrade(mods, { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress, onQueueUpdate, signal, concurrency }));
       } else if (type === 'upgrade-all') {
-        job = startOrbitJob('Upgrading all mods', ({ onLog, onProgress }) =>
-          engine.runNativeUpgrade([], { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress }));
+        job = startOrbitJob('Upgrading all mods', ({ onLog, onProgress, onQueueUpdate, signal }) =>
+          engine.runNativeUpgrade([], { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress, onQueueUpdate, signal, concurrency }));
       } else {
         return sendJson(res, 400, { error: `Unknown action type: ${type}` });
       }
@@ -1274,6 +1415,18 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       return sendJson(res, 409, { error: e.message });
     }
+  }
+
+  // API: Cancel Running Job
+  if (req.method === 'POST' && pathname.startsWith('/api/jobs/') && pathname.endsWith('/cancel')) {
+    const jobId = pathname.slice('/api/jobs/'.length, -'/cancel'.length);
+    const job = jobs.get(jobId);
+    if (!job) return sendJson(res, 404, { error: 'Job not found' });
+    if (job.status === 'running' && job.abortController) {
+      job.abortController.abort();
+      return sendJson(res, 200, { ok: true, cancelling: true });
+    }
+    return sendJson(res, 200, { ok: true, cancelling: false });
   }
 
   // API: Job SSE Stream
@@ -1288,9 +1441,12 @@ const server = http.createServer(async (req, res) => {
       'Connection': 'keep-alive',
     });
 
-    // Replay existing logs
+    // Replay existing logs & queue
     for (const line of job.logs) {
       res.write(`event: log\ndata: ${JSON.stringify({ line })}\n\n`);
+    }
+    if (job.queue && job.queue.length) {
+      res.write(`event: queue\ndata: ${JSON.stringify({ items: job.queue })}\n\n`);
     }
     res.write(`event: progress\ndata: ${JSON.stringify({ progress: job.progress })}\n\n`);
 
@@ -1304,12 +1460,111 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // API: Crash & Freeze Doctor
+  if (req.method === 'GET' && pathname === '/api/crash-doctor') {
+    try {
+      const hw = tools.detectHardware(false);
+      const report = tools.analyzeKspCrash(state.kspPath, state.modsList, state.modsById, hw);
+      return sendJson(res, 200, { ...report, hardware: hw });
+    } catch (e) {
+      return sendJson(res, 500, { error: e.message });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/crash-doctor/fix') {
+    try {
+      const body = await readJsonBody(req);
+      const result = tools.applyCrashFix(body.fixId, state.kspPath);
+      return sendJson(res, 200, result);
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
+  }
+
+  // API: Hardware & VRAM Guard
+  if (req.method === 'GET' && pathname === '/api/hardware') {
+    const force = urlObj.searchParams.get('force') === '1';
+    const hw = tools.detectHardware(force);
+    const parallax = tools.inspectParallaxTuning(state.kspPath);
+    return sendJson(res, 200, { ...hw, parallax });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/hardware/tune-1080p') {
+    try {
+      const result = tools.applyParallax1080pTune(state.kspPath);
+      return sendJson(res, 200, result);
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
+  }
+
+  // API: KSP Saves & Auto-Backup
+  if (req.method === 'GET' && pathname === '/api/saves') {
+    try {
+      return sendJson(res, 200, tools.listKspSaves(state.kspPath, DATA_DIR));
+    } catch (e) {
+      return sendJson(res, 500, { error: e.message });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/saves/backup') {
+    try {
+      const body = await readJsonBody(req);
+      const result = tools.backupKspSaves(state.kspPath, DATA_DIR, body.reason || 'Manual Backup');
+      return sendJson(res, 200, { ok: true, ...result });
+    } catch (e) {
+      return sendJson(res, 500, { error: e.message });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/saves/restore') {
+    try {
+      if (isKspRunning()) {
+        return sendJson(res, 409, { error: 'Please close Kerbal Space Program before restoring saves.' });
+      }
+      const body = await readJsonBody(req);
+      const result = tools.restoreKspSavesBackup(state.kspPath, DATA_DIR, body.backupId);
+      return sendJson(res, 200, result);
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
+  }
+
+const KNOWN_VISUAL_MOD_IDS = new Set([
+  'Deferred', 'ParallaxContinued', 'Parallax', 'Parallax-StockTextures',
+  'AstronomersVisualPack', 'AVP-2kTextures', 'AVP-4kTextures', 'AVP-8kTextures',
+  'EnvironmentalVisualEnhancements', 'EnvironmentalVisualEnhancements-HR',
+  'Scatterer', 'Scatterer-config', 'Scatterer-sunflare',
+  'Firefly', 'ReStock', 'ReStockPlus', 'Waterfall', 'WaterfallRestock', 'StockWaterfallEffects',
+  'TUFX', 'BallisticFoxsNeutralTUFXProfile', 'DistantObject', 'DistantObject-default',
+  'VaporCones', 'PlanetShine', 'PlanetShine-Config-Default', 'EngineLightRelit',
+  'TextureReplacer', 'Spectra', 'VolumetricClouds',
+]);
+
+function detectInstalledVisualSetup() {
+  const installedExplicit = state.modsList.filter(m => m.installed && !m.autoInstalled);
+  const visualMods = installedExplicit.filter(m =>
+    KNOWN_VISUAL_MOD_IDS.has(m.id) || (m.tags || []).some(t => t.toLowerCase() === 'graphics')
+  );
+  if (!visualMods.length) {
+    return { count: 0, label: null, modIds: [], modNames: [] };
+  }
+  const activeProf = readAllProfiles().find(p => computeProfileDiff(p).isExactMatch);
+  return {
+    count: visualMods.length,
+    label: activeProf ? activeProf.name : `${visualMods.length} Visual Mods`,
+    modIds: visualMods.map(m => m.id),
+    modNames: visualMods.map(m => m.name),
+  };
+}
+
   // API: Modpacks Hub (Official + Approved Community Modpacks — 100% verified CKAN IDs only!)
   if (req.method === 'GET' && pathname === '/api/modpacks') {
     try {
       const force = urlObj.searchParams.get('force') === '1';
       const packs = await fetchModpacksCatalog(force);
-      return sendJson(res, 200, { packs, repo: GITHUB_REPO });
+      const detectedVisuals = detectInstalledVisualSetup();
+      return sendJson(res, 200, { packs, repo: GITHUB_REPO, detectedVisuals });
     } catch (e) {
       return sendJson(res, 500, { error: e.message });
     }
@@ -1320,36 +1575,56 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const packId = String(body.packId || '');
       const saveOnly = Boolean(body.saveOnly);
+      const combineVisuals = Boolean(body.combineVisuals);
       const packs = await fetchModpacksCatalog(false);
       const pack = packs.find(p => p.id === packId);
       if (!pack) return sendJson(res, 404, { error: 'Modpack not found' });
 
+      // Optionally combine with the user's currently detected visual modpack!
+      let finalModIds = [...pack.mods];
+      let finalName = pack.name;
+      let finalDesc = pack.description;
+      if (combineVisuals) {
+        const vis = detectInstalledVisualSetup();
+        if (vis.modIds.length) {
+          const merged = new Set([...finalModIds, ...vis.modIds]);
+          finalModIds = [...merged];
+          finalName = `${pack.name} + Visuals`;
+          finalDesc = `${pack.description} Combined with your ${vis.label} visual setup.`;
+        }
+      }
+
       // Create/save a new Profile for this modpack
-      let id = slugifyProfile(pack.name);
+      let id = slugifyProfile(finalName);
       ensureProfilesDir();
       if (fs.existsSync(path.join(PROFILES_DIR, `${id}.json`))) {
         id = `${id}-${Date.now().toString(36).slice(-4)}`;
       }
       const now = new Date().toISOString();
-      const allMods = pack.modPreviews.map(m => ({
-        id: m.id,
-        name: m.name,
-        version: state.modsById.get(m.id)?.version || '',
-        autoInstalled: false,
-      }));
+      let totalSize = 0;
+      const allMods = finalModIds.map(mid => {
+        const info = state.modsById.get(mid);
+        if (info) totalSize += (info.installSize || info.downloadSize || 0);
+        return {
+          id: mid,
+          name: info ? info.name : mid,
+          version: info ? info.version : '',
+          autoInstalled: false,
+        };
+      });
       const profile = {
         id,
-        name: pack.name,
-        description: pack.description,
+        name: finalName,
+        description: finalDesc,
         color: pack.color,
         kspVersion: state.kspVersion,
         createdAt: now,
         updatedAt: now,
-        mods: pack.mods,
+        mods: finalModIds,
         allMods,
         modCount: allMods.length,
-        explicitCount: pack.mods.length,
-        totalSize: pack.totalSize,
+        explicitCount: finalModIds.length,
+        totalSize,
       };
       saveProfileFile(profile);
 
@@ -1362,7 +1637,8 @@ const server = http.createServer(async (req, res) => {
       if (diff.isExactMatch) {
         return sendJson(res, 200, { alreadyActive: true, profile });
       }
-      const job = startOrbitJob(`Installing modpack "${pack.name}"`, async ({ onLog, onProgress }) => {
+      const concurrency = readOrbitSettings().downloadConcurrency || 3;
+      const job = startOrbitJob(`Installing modpack "${finalName}"`, async ({ onLog, onProgress, onQueueUpdate, signal }) => {
         if (diff.toRemove.length) {
           await engine.runNativeRemove(diff.toRemove, {
             kspPath: state.kspPath,
@@ -1377,7 +1653,10 @@ const server = http.createServer(async (req, res) => {
             dataDir: DATA_DIR,
             modsById: state.modsById,
             onLog,
-            onProgress: p => onProgress(diff.toRemove.length ? 30 + Math.round(p * 0.7) : p),
+            onQueueUpdate,
+            signal,
+            concurrency,
+            onProgress: (p, stats) => onProgress(diff.toRemove.length ? 30 + Math.round(p * 0.7) : p, stats),
           });
         }
       });
@@ -1392,6 +1671,8 @@ const server = http.createServer(async (req, res) => {
     const settings = readOrbitSettings();
     const freeBytes = getFreeDiskSpaceBytes(state.kspPath);
     const { stashBytes, stashedProfiles } = getStashStats();
+    const hardware = tools.detectHardware(false);
+    const parallax = tools.inspectParallaxTuning(state.kspPath);
     return sendJson(res, 200, {
       ...settings,
       kspPath: state.kspPath,
@@ -1400,6 +1681,8 @@ const server = http.createServer(async (req, res) => {
       gameDataSize: state.gameDataSize,
       stashBytes,
       stashedProfiles,
+      hardware,
+      parallax,
     });
   }
 
@@ -1415,6 +1698,24 @@ const server = http.createServer(async (req, res) => {
       }
       if (typeof body.setupCompleted === 'boolean') {
         next.setupCompleted = body.setupCompleted;
+      }
+      if (body.downloadConcurrency !== undefined) {
+        const c = parseInt(body.downloadConcurrency, 10);
+        if (c >= 1 && c <= 4) next.downloadConcurrency = c;
+      }
+      if (typeof body.isolateSaves === 'boolean') {
+        next.isolateSaves = body.isolateSaves;
+      }
+      if (typeof body.autoBackupSaves === 'boolean') {
+        next.autoBackupSaves = body.autoBackupSaves;
+      }
+      if (body.launchArgs && typeof body.launchArgs === 'object') {
+        const cur = readOrbitSettings().launchArgs || {};
+        next.launchArgs = {
+          borderless: body.launchArgs.borderless !== undefined ? Boolean(body.launchArgs.borderless) : Boolean(cur.borderless),
+          forceD3d11: body.launchArgs.forceD3d11 !== undefined ? Boolean(body.launchArgs.forceD3d11) : Boolean(cur.forceD3d11),
+          customArgs: body.launchArgs.customArgs !== undefined ? String(body.launchArgs.customArgs).slice(0, 200) : String(cur.customArgs || ''),
+        };
       }
       if (body.autoDetectKsp) {
         next.kspPath = engine.detectKspPath('');
@@ -1505,6 +1806,57 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // API: Import Orbit Discord Share Code (preview or save)
+  if (req.method === 'POST' && pathname === '/api/profiles/import-code') {
+    try {
+      const body = await readJsonBody(req);
+      const decoded = tools.decodeShareCode(body.code, state.modsById);
+      if (body.previewOnly) {
+        return sendJson(res, 200, { preview: decoded });
+      }
+      let id = slugifyProfile(body.name || decoded.name);
+      ensureProfilesDir();
+      if (fs.existsSync(path.join(PROFILES_DIR, `${id}.json`))) {
+        id = `${id}-${Date.now().toString(36).slice(-4)}`;
+      }
+      const now = new Date().toISOString();
+      const allMods = decoded.modPreviews.map(m => ({
+        id: m.id,
+        name: m.name,
+        version: m.version,
+        autoInstalled: false,
+      }));
+      const profile = {
+        id,
+        name: String(body.name || decoded.name).trim(),
+        description: String(body.description ?? decoded.description).trim(),
+        color: decoded.color,
+        kspVersion: state.kspVersion,
+        createdAt: now,
+        updatedAt: now,
+        mods: decoded.mods,
+        allMods,
+        modCount: allMods.length,
+        explicitCount: decoded.mods.length,
+        totalSize: decoded.totalSize,
+      };
+      saveProfileFile(profile);
+
+      let appliedConfigs = 0;
+      if (body.applyConfigs && decoded.configs.length) {
+        appliedConfigs = tools.applyImportedConfigs(state.kspPath, decoded.configs);
+      }
+
+      return sendJson(res, 200, {
+        profile: { ...profile, diff: computeProfileDiff(profile) },
+        appliedConfigs,
+        skippedMods: decoded.skippedMods,
+      });
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
+  }
+
   if (pathname.startsWith('/api/profiles/')) {
     const rest = pathname.slice('/api/profiles/'.length);
     const parts = rest.split('/');
@@ -1514,6 +1866,17 @@ const server = http.createServer(async (req, res) => {
 
     if (!fs.existsSync(profPath)) return sendJson(res, 404, { error: 'Profile not found' });
     const profile = JSON.parse(fs.readFileSync(profPath, 'utf8'));
+
+    // Generate 1-click Discord Share Code (ORBIT1:...)
+    if (req.method === 'POST' && subAction === 'share-code') {
+      try {
+        const body = await readJsonBody(req);
+        const result = tools.encodeShareCode(profile, state.kspPath, Boolean(body.includeConfigs));
+        return sendJson(res, 200, result);
+      } catch (e) {
+        return sendJson(res, 400, { error: e.message });
+      }
+    }
 
     // Export as .ckan metapackage
     if (req.method === 'GET' && subAction === 'export') {
@@ -1543,18 +1906,26 @@ const server = http.createServer(async (req, res) => {
         }
 
         const settings = readOrbitSettings();
+        const concurrency = settings.downloadConcurrency || 3;
+        const allProfs = readAllProfiles();
+        const currentActive = allProfs.find(p => computeProfileDiff(p).isExactMatch);
+        const stashFromId = currentActive ? currentActive.id : '_last-unsaved';
+
+        // Save Protection: auto-backup saves before switching profiles!
+        if (settings.autoBackupSaves !== false) {
+          try { tools.backupKspSaves(state.kspPath, DATA_DIR, `Pre-Switch to ${profile.name}`); } catch {}
+        }
+
         if (settings.switchMode === 'instant') {
           if (isKspRunning()) {
             return sendJson(res, 409, { error: 'Please close Kerbal Space Program before instant-switching profiles.' });
           }
 
           const t0 = Date.now();
-          // Find which profile matches current install (or stash under _unsaved)
-          const allProfs = readAllProfiles();
-          const currentActive = allProfs.find(p => computeProfileDiff(p).isExactMatch);
-          const stashFromId = currentActive ? currentActive.id : '_last-unsaved';
-
           stashCurrentGameData(stashFromId);
+          if (settings.isolateSaves) {
+            try { tools.swapProfileSaves(state.kspPath, stashFromId, profile.id); } catch {}
+          }
 
           // Try instant restore from warm stash
           const restored = restoreStashedGameData(profile.id);
@@ -1565,7 +1936,7 @@ const server = http.createServer(async (req, res) => {
             if (!postDiff.isCleanSlate && postDiff.toInstall.length) {
               const job = startOrbitJob(
                 `Instant-swapped to "${profile.name}" (+${postDiff.toInstall.length} new mod${postDiff.toInstall.length > 1 ? 's' : ''})`,
-                ({ onLog, onProgress }) => engine.runNativeInstall(postDiff.toInstall, { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress })
+                ({ onLog, onProgress, onQueueUpdate, signal }) => engine.runNativeInstall(postDiff.toInstall, { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress, onQueueUpdate, signal, concurrency })
               );
               return sendJson(res, 200, { jobId: job.id, title: job.title });
             }
@@ -1583,13 +1954,16 @@ const server = http.createServer(async (req, res) => {
           // First-time hydration of a cold profile via Orbit native engine
           const job = startOrbitJob(
             `Preparing "${profile.name}" for Instant Swap`,
-            ({ onLog, onProgress }) => engine.runNativeInstall(profile.mods || [], { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress })
+            ({ onLog, onProgress, onQueueUpdate, signal }) => engine.runNativeInstall(profile.mods || [], { kspPath: state.kspPath, dataDir: DATA_DIR, modsById: state.modsById, onLog, onProgress, onQueueUpdate, signal, concurrency })
           );
           return sendJson(res, 200, { jobId: job.id, title: job.title });
         }
 
         // Standard Space-Saving native diff mode
-        const job = startOrbitJob(`Switching to profile "${profile.name}"`, async ({ onLog, onProgress }) => {
+        if (settings.isolateSaves && !isKspRunning()) {
+          try { tools.swapProfileSaves(state.kspPath, stashFromId, profile.id); } catch {}
+        }
+        const job = startOrbitJob(`Switching to profile "${profile.name}"`, async ({ onLog, onProgress, onQueueUpdate, signal }) => {
           if (diff.isCleanSlate) {
             await engine.runNativeRemove([], { kspPath: state.kspPath, modsById: state.modsById, onLog, onProgress, removeAll: true });
             return;
@@ -1608,7 +1982,10 @@ const server = http.createServer(async (req, res) => {
               dataDir: DATA_DIR,
               modsById: state.modsById,
               onLog,
-              onProgress: p => onProgress(diff.toRemove.length ? 40 + Math.round(p * 0.6) : p),
+              onQueueUpdate,
+              signal,
+              concurrency,
+              onProgress: (p, stats) => onProgress(diff.toRemove.length ? 40 + Math.round(p * 0.6) : p, stats),
             });
           }
         });
@@ -1690,15 +2067,23 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true });
   }
 
-  // API: Launch KSP
+  // API: Launch KSP (with custom launch options!)
   if (req.method === 'POST' && pathname === '/api/launch-ksp') {
     const kspExe = path.join(state.kspPath, 'KSP_x64.exe');
+    const launchArgs = readOrbitSettings().launchArgs || {};
+    const args = [];
+    if (launchArgs.borderless) args.push('-popupwindow');
+    if (launchArgs.forceD3d11) args.push('-force-d3d11');
+    if (launchArgs.customArgs && launchArgs.customArgs.trim()) {
+      const extra = launchArgs.customArgs.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+      for (const tok of extra) args.push(tok.replace(/^"|"$/g, ''));
+    }
     if (fs.existsSync(kspExe)) {
-      spawn(kspExe, [], { cwd: state.kspPath, detached: true, stdio: 'ignore' }).unref();
-      return sendJson(res, 200, { ok: true, launched: kspExe });
+      spawn(kspExe, args, { cwd: state.kspPath, detached: true, stdio: 'ignore' }).unref();
+      return sendJson(res, 200, { ok: true, launched: kspExe, args });
     }
     spawn('cmd', ['/c', 'start', '', 'steam://rungameid/220200'], { detached: true, stdio: 'ignore' }).unref();
-    return sendJson(res, 200, { ok: true, launched: 'steam://rungameid/220200' });
+    return sendJson(res, 200, { ok: true, launched: 'steam://rungameid/220200', args: [] });
   }
 
   // API: Built-in GameData File Explorer
@@ -1828,6 +2213,8 @@ function startServer(options = {}) {
       const actualPort = server.address().port;
       // Load slim catalog right after port binds so Electron window shows immediately
       try { loadCkanData(); } catch (e) { console.error('Initial catalog load error:', e); }
+      // Warm hardware detection asynchronously so first UI load is instant
+      setTimeout(() => { try { tools.detectHardware(false); } catch {} }, 150);
       console.log(`Orbit Mod Manager running at http://127.0.0.1:${actualPort}`);
       resolve({ server, port: actualPort });
     });

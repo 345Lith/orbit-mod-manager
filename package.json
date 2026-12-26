@@ -1,6 +1,6 @@
 {
   "name": "orbit-mod-manager",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Orbit — Standalone Modern Mod Manager for Kerbal Space Program",
   "main": "electron-main.js",
   "author": "Orbit",
@@ -21,9 +21,14 @@
       "electron-main.js",
       "server.js",
       "orbit-engine.js",
+      "orbit-tools.js",
+      "orbit-extract-worker.js",
       "modpacks.json",
       "public/**/*",
       "package.json"
+    ],
+    "asarUnpack": [
+      "orbit-extract-worker.js"
     ],
     "win": {
       "target": [

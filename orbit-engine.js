@@ -6,6 +6,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const { Worker } = require('worker_threads');
 const AdmZip = require('adm-zip');
 
 const CKAN_META_TARBALL = 'https://github.com/KSP-CKAN/CKAN-meta/archive/refs/heads/master.tar.gz';
@@ -390,20 +391,23 @@ function resolveInstallPlan(requestedIds, modsById, installedIdsSet) {
 
 // ---------- Native Downloader + Cache + Hash Verification ----------
 
-function sha256File(filePath) {
-  const hash = crypto.createHash('sha256');
-  const data = fs.readFileSync(filePath);
-  hash.update(data);
-  return hash.digest('hex').toUpperCase();
+function sha256FileAsync(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex').toUpperCase()));
+    stream.on('error', reject);
+  });
 }
 
-function findCachedArchive(mod, downloadsDir) {
+async function findCachedArchiveAsync(mod, downloadsDir) {
   const expectedSha256 = (mod.downloadHash?.sha256 || '').toUpperCase();
   const safeName = `${mod.id}-${String(mod.version || 'latest').replace(/[^a-zA-Z0-9._-]/g, '_')}.zip`;
   const orbitPath = path.join(downloadsDir, safeName);
 
   if (fs.existsSync(orbitPath)) {
-    if (!expectedSha256 || sha256File(orbitPath) === expectedSha256) {
+    if (!expectedSha256 || (await sha256FileAsync(orbitPath)) === expectedSha256) {
       return orbitPath;
     }
   }
@@ -417,7 +421,7 @@ function findCachedArchive(mod, downloadsDir) {
       for (const f of files) {
         if (f.toLowerCase().includes(needle) && f.endsWith('.zip')) {
           const full = path.join(legacyDir, f);
-          if (!expectedSha256 || sha256File(full) === expectedSha256) {
+          if (!expectedSha256 || (await sha256FileAsync(full)) === expectedSha256) {
             return full;
           }
         }
@@ -427,14 +431,17 @@ function findCachedArchive(mod, downloadsDir) {
   return null;
 }
 
-async function downloadModArchive(mod, dataDir, onLog, onStepProgress) {
+async function downloadModArchive(mod, dataDir, onLog, onStepProgress, opts = {}) {
+  const { signal = null, retries = 2 } = opts;
   const downloadsDir = path.join(dataDir, 'downloads');
   fs.mkdirSync(downloadsDir, { recursive: true });
 
-  const cached = findCachedArchive(mod, downloadsDir);
+  if (signal?.aborted) throw new Error('Operation cancelled by user.');
+
+  const cached = await findCachedArchiveAsync(mod, downloadsDir);
   if (cached) {
     onLog(`Using cached archive for ${mod.name}`);
-    onStepProgress(100);
+    onStepProgress(100, { cached: true, downloadedBytes: mod.downloadSize || 0, totalBytes: mod.downloadSize || 0 });
     return cached;
   }
 
@@ -443,68 +450,102 @@ async function downloadModArchive(mod, dataDir, onLog, onStepProgress) {
 
   for (const url of urls) {
     if (!url) continue;
-    try {
-      onLog(`Downloading ${mod.name} from ${new URL(url).hostname}...`);
-      const res = await fetch(url, {
-        headers: { 'User-Agent': USER_AGENT },
-        redirect: 'follow',
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-      const total = parseInt(res.headers.get('content-length') || '0', 10) || mod.downloadSize || 0;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      if (signal?.aborted) throw new Error('Operation cancelled by user.');
       const safeName = `${mod.id}-${String(mod.version || 'latest').replace(/[^a-zA-Z0-9._-]/g, '_')}.zip`;
       const destPath = path.join(downloadsDir, safeName);
-      const tmpPath = `${destPath}.part`;
+      const tmpPath = `${destPath}.${process.pid}.${Date.now()}.part`;
+      let out = null;
 
-      const out = fs.createWriteStream(tmpPath);
-      const reader = res.body.getReader();
-      let received = 0;
-      const dlStart = Date.now();
-      let lastReport = dlStart;
-      let lastBytes = 0;
-      let smoothBps = 0;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        out.write(Buffer.from(value));
-        received += value.length;
-
-        const now = Date.now();
-        const dt = (now - lastReport) / 1000;
-        if (dt >= 0.35) {
-          const instantBps = (received - lastBytes) / dt;
-          smoothBps = smoothBps > 0 ? (smoothBps * 0.65 + instantBps * 0.35) : instantBps;
-          lastReport = now;
-          lastBytes = received;
-
-          const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0;
-          const remaining = total > 0 ? Math.max(0, total - received) : 0;
-          const etaSec = (total > 0 && smoothBps > 100) ? Math.round(remaining / smoothBps) : null;
-          onStepProgress(pct, { speedBps: smoothBps, etaSec, downloadedBytes: received, totalBytes: total });
+      try {
+        if (attempt > 0) {
+          const waitMs = attempt === 1 ? 1000 : 2500;
+          onLog(`Retrying ${mod.name} (attempt ${attempt + 1}/${retries + 1})...`);
+          await new Promise((res, rej) => {
+            const t = setTimeout(res, waitMs);
+            if (signal) {
+              const onAbort = () => { clearTimeout(t); rej(new Error('Operation cancelled by user.')); };
+              if (signal.aborted) return onAbort();
+              signal.addEventListener('abort', onAbort, { once: true });
+            }
+          });
+        } else {
+          onLog(`Downloading ${mod.name} from ${new URL(url).hostname}...`);
         }
-      }
-      await new Promise((resolve, reject) => {
-        out.on('finish', resolve);
-        out.on('error', reject);
-        out.end();
-      });
 
-      const expectedSha256 = (mod.downloadHash?.sha256 || '').toUpperCase();
-      if (expectedSha256) {
-        const actual = sha256File(tmpPath);
-        if (actual !== expectedSha256) {
-          fs.unlinkSync(tmpPath);
-          throw new Error(`SHA-256 mismatch for ${mod.name}`);
+        const res = await fetch(url, {
+          headers: { 'User-Agent': USER_AGENT },
+          redirect: 'follow',
+          signal: signal || undefined,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const total = parseInt(res.headers.get('content-length') || '0', 10) || mod.downloadSize || 0;
+        out = fs.createWriteStream(tmpPath);
+        const reader = res.body.getReader();
+        let received = 0;
+        const dlStart = Date.now();
+        let lastReport = dlStart;
+        let lastBytes = 0;
+        let smoothBps = 0;
+
+        while (true) {
+          if (signal?.aborted) {
+            try { await reader.cancel(); } catch {}
+            throw new Error('Operation cancelled by user.');
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          out.write(Buffer.from(value));
+          received += value.length;
+
+          const now = Date.now();
+          const dt = (now - lastReport) / 1000;
+          if (dt >= 0.3) {
+            const instantBps = (received - lastBytes) / dt;
+            smoothBps = smoothBps > 0 ? (smoothBps * 0.65 + instantBps * 0.35) : instantBps;
+            lastReport = now;
+            lastBytes = received;
+
+            const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0;
+            const remaining = total > 0 ? Math.max(0, total - received) : 0;
+            const etaSec = (total > 0 && smoothBps > 100) ? Math.round(remaining / smoothBps) : null;
+            onStepProgress(pct, { speedBps: smoothBps, etaSec, downloadedBytes: received, totalBytes: total });
+          }
         }
-      }
+        await new Promise((resolve, reject) => {
+          out.on('finish', resolve);
+          out.on('error', reject);
+          out.end();
+        });
+        out = null;
 
-      if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
-      fs.renameSync(tmpPath, destPath);
-      onStepProgress(100);
-      return destPath;
-    } catch (e) {
-      lastErr = e;
+        if (signal?.aborted) {
+          try { fs.unlinkSync(tmpPath); } catch {}
+          throw new Error('Operation cancelled by user.');
+        }
+
+        const expectedSha256 = (mod.downloadHash?.sha256 || '').toUpperCase();
+        if (expectedSha256) {
+          const actual = await sha256FileAsync(tmpPath);
+          if (actual !== expectedSha256) {
+            try { fs.unlinkSync(tmpPath); } catch {}
+            throw new Error(`SHA-256 mismatch for ${mod.name}`);
+          }
+        }
+
+        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+        fs.renameSync(tmpPath, destPath);
+        onStepProgress(100, { speedBps: 0, etaSec: 0, downloadedBytes: total || received, totalBytes: total || received });
+        return destPath;
+      } catch (e) {
+        if (out) { try { out.destroy(); } catch {} }
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+        if (signal?.aborted || e.name === 'AbortError' || /cancelled/i.test(e.message || '')) {
+          throw new Error('Operation cancelled by user.');
+        }
+        lastErr = e;
+      }
     }
   }
 
@@ -665,9 +706,53 @@ function extractModArchive(zipPath, mod, kspPath, onLog) {
   return [...new Set(installedFiles)];
 }
 
+function extractModArchiveAsync(zipPath, mod, kspPath, onLog) {
+  onLog(`Installing ${mod.name} ${mod.version}...`);
+  let workerPath = path.join(__dirname, 'orbit-extract-worker.js');
+  if (workerPath.includes('app.asar') && !workerPath.includes('app.asar.unpacked')) {
+    const unpacked = workerPath.replace('app.asar', 'app.asar.unpacked');
+    if (fs.existsSync(unpacked)) workerPath = unpacked;
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      const worker = new Worker(workerPath, {
+        workerData: {
+          zipPath,
+          modId: mod.id,
+          installDirectives: mod.installDirectives || null,
+          kspPath,
+        },
+      });
+      let settled = false;
+      worker.on('message', msg => {
+        if (settled) return;
+        settled = true;
+        if (msg && msg.ok) resolve(msg.files || []);
+        else reject(new Error(msg?.error || `Failed to extract ${mod.name}`));
+      });
+      worker.on('error', err => {
+        if (settled) return;
+        settled = true;
+        // Fallback to in-process extraction if worker cannot start
+        try { resolve(extractModArchive(zipPath, mod, kspPath, () => {})); }
+        catch (e) { reject(e); }
+      });
+      worker.on('exit', code => {
+        if (!settled && code !== 0) {
+          settled = true;
+          reject(new Error(`Extractor exited with code ${code}`));
+        }
+      });
+    } catch {
+      try { resolve(extractModArchive(zipPath, mod, kspPath, () => {})); }
+      catch (e) { reject(e); }
+    }
+  });
+}
+
 // ---------- High-Level Native Operations ----------
 
-async function runNativeInstall(requestedIds, { kspPath, dataDir, modsById, onLog, onProgress }) {
+async function runNativeInstall(requestedIds, { kspPath, dataDir, modsById, onLog, onProgress, onQueueUpdate, signal, concurrency = 3 }) {
   const reg = readOrbitRegistry(kspPath);
   const installedIds = new Set(Object.keys(reg.installed_modules || {}));
 
@@ -681,30 +766,130 @@ async function runNativeInstall(requestedIds, { kspPath, dataDir, modsById, onLo
     return;
   }
 
-  onLog(`Resolved ${toInstall.length} mod${toInstall.length === 1 ? '' : 's'} to install: ${toInstall.map(x => x.mod.name).join(', ')}`);
+  const maxWorkers = Math.max(1, Math.min(4, Number(concurrency) || 3));
+  onLog(`Resolved ${toInstall.length} mod${toInstall.length === 1 ? '' : 's'} to install (parallel x${Math.min(maxWorkers, toInstall.length)}): ${toInstall.map(x => x.mod.name).join(', ')}`);
 
-  // Step 1: Download / verify all archives (0% -> 60%)
-  const archives = [];
-  for (let i = 0; i < toInstall.length; i++) {
-    const item = toInstall[i];
-    const zipPath = await downloadModArchive(item.mod, dataDir, onLog, (stepPct, stats) => {
-      const overall = Math.round(((i + stepPct / 100) / toInstall.length) * 60);
-      onProgress(overall, stats || null);
-    });
-    archives.push({ ...item, zipPath });
+  // Per-mod download queue state
+  const queueState = toInstall.map(item => ({
+    id: item.mod.id,
+    name: item.mod.name,
+    version: item.mod.version,
+    status: 'queued', // 'queued' | 'downloading' | 'cached' | 'extracting' | 'done' | 'error' | 'cancelled'
+    pct: 0,
+    speedBps: 0,
+    downloadedBytes: 0,
+    totalBytes: item.mod.downloadSize || 0,
+    etaSec: null,
+  }));
+
+  let lastEmit = 0;
+  const emitQueue = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastEmit < 160) return;
+    lastEmit = now;
+    if (typeof onQueueUpdate === 'function') {
+      onQueueUpdate(queueState.map(x => ({ ...x })));
+    }
+  };
+
+  const computeOverallDlProgress = () => {
+    let sumPct = 0;
+    let totalSpeed = 0;
+    let totalDl = 0;
+    let totalSize = 0;
+    for (const q of queueState) {
+      sumPct += q.pct;
+      if (q.status === 'downloading') totalSpeed += q.speedBps || 0;
+      totalDl += q.downloadedBytes || 0;
+      totalSize += q.totalBytes || 0;
+    }
+    const pct = Math.round((sumPct / (queueState.length * 100)) * 60);
+    const remaining = Math.max(0, totalSize - totalDl);
+    const etaSec = (totalSpeed > 100 && remaining > 0) ? Math.round(remaining / totalSpeed) : null;
+    onProgress(pct, { speedBps: totalSpeed, etaSec, downloadedBytes: totalDl, totalBytes: totalSize });
+  };
+
+  emitQueue(true);
+
+  // Step 1: Parallel download / verify all archives (0% -> 60%)
+  const archives = new Array(toInstall.length);
+  let nextIdx = 0;
+  let firstError = null;
+
+  const worker = async () => {
+    while (true) {
+      if (firstError || signal?.aborted) return;
+      const idx = nextIdx++;
+      if (idx >= toInstall.length) return;
+      const item = toInstall[idx];
+      const qEntry = queueState[idx];
+      qEntry.status = 'downloading';
+      emitQueue(true);
+      try {
+        const zipPath = await downloadModArchive(
+          item.mod,
+          dataDir,
+          onLog,
+          (stepPct, stats) => {
+            qEntry.pct = stepPct;
+            if (stats?.cached) qEntry.status = 'cached';
+            if (stats) {
+              qEntry.speedBps = stats.speedBps || 0;
+              qEntry.downloadedBytes = stats.downloadedBytes || qEntry.downloadedBytes;
+              qEntry.totalBytes = stats.totalBytes || qEntry.totalBytes;
+              qEntry.etaSec = stats.etaSec ?? null;
+            }
+            computeOverallDlProgress();
+            emitQueue(false);
+          },
+          { signal, retries: 2 }
+        );
+        qEntry.pct = 100;
+        qEntry.speedBps = 0;
+        if (qEntry.status !== 'cached') qEntry.status = 'downloaded';
+        archives[idx] = { ...item, zipPath };
+        computeOverallDlProgress();
+        emitQueue(true);
+      } catch (err) {
+        qEntry.status = signal?.aborted ? 'cancelled' : 'error';
+        qEntry.speedBps = 0;
+        emitQueue(true);
+        if (!firstError) firstError = err;
+        return;
+      }
+    }
+  };
+
+  const workerCount = Math.min(maxWorkers, toInstall.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  if (signal?.aborted) {
+    for (const q of queueState) {
+      if (q.status === 'queued' || q.status === 'downloading') q.status = 'cancelled';
+    }
+    emitQueue(true);
+    throw new Error('Operation cancelled by user.');
   }
+  if (firstError) throw firstError;
 
-  // Step 2: Extract into GameData & record files (60% -> 100%)
+  // Step 2: Extract into GameData off the main thread so Orbit UI stays 100% responsive (60% -> 100%)
   for (let i = 0; i < archives.length; i++) {
+    if (signal?.aborted) throw new Error('Operation cancelled by user.');
     const { mod, autoInstalled, zipPath } = archives[i];
-    const files = extractModArchive(zipPath, mod, kspPath, onLog);
+    queueState[i].status = 'extracting';
+    emitQueue(true);
+    const files = await extractModArchiveAsync(zipPath, mod, kspPath, onLog);
     reg.installed_modules[mod.id] = {
       version: mod.version,
       install_time: new Date().toISOString(),
       auto_installed: autoInstalled,
+      disabled: false,
+      pinned: false,
       installed_files: files,
       source_module: mod.rawModule || { identifier: mod.id, name: mod.name, version: mod.version },
     };
+    queueState[i].status = 'done';
+    emitQueue(true);
     onProgress(60 + Math.round(((i + 1) / archives.length) * 40));
   }
 
@@ -786,8 +971,13 @@ async function runNativeRemove(targetIds, { kspPath, modsById, onLog, onProgress
     const name = modsById.get(id)?.name || info?.source_module?.name || id;
     onLog(`Removing ${name}...`);
     deleteModFiles(kspPath, info?.installed_files || []);
+    const disabledDir = path.join(kspPath, 'Orbit', 'disabled', id);
+    if (fs.existsSync(disabledDir)) {
+      try { fs.rmSync(disabledDir, { recursive: true, force: true }); } catch {}
+    }
     delete inst[id];
     onProgress(Math.round(((i + 1) / list.length) * 95));
+    await new Promise(r => setImmediate(r));
   }
 
   onLog('Committing Orbit registry...');
@@ -801,35 +991,122 @@ async function runNativeUpgrade(targetIds, ctx) {
   const inst = reg.installed_modules || {};
   const list = targetIds.length
     ? targetIds
-    : Object.keys(inst).filter(id => ctx.modsById.get(id)?.hasUpdate);
+    : Object.keys(inst).filter(id => ctx.modsById.get(id)?.hasUpdate && !inst[id]?.pinned);
 
   if (!list.length) {
-    ctx.onLog('All mods are already up to date.');
+    const skippedPinned = Object.keys(inst).filter(id => ctx.modsById.get(id)?.hasUpdate && inst[id]?.pinned).length;
+    ctx.onLog(skippedPinned
+      ? `All unpinned mods are up to date (${skippedPinned} pinned mod${skippedPinned > 1 ? 's' : ''} kept at locked version).`
+      : 'All mods are already up to date.');
     ctx.onProgress(100);
     return;
   }
 
-  const autoFlags = new Map(list.map(id => [id, Boolean(inst[id]?.auto_installed)]));
-  // Remove old files without dropping dependents, then install latest
+  const savedMeta = new Map(list.map(id => [id, {
+    auto_installed: Boolean(inst[id]?.auto_installed),
+    pinned: Boolean(inst[id]?.pinned),
+    disabled: Boolean(inst[id]?.disabled),
+  }]));
+
+  // Remove old files (including disabled stash if disabled) without dropping dependents, then install latest
   for (const id of list) {
     const info = inst[id];
     if (!info) continue;
     ctx.onLog(`Removing old version of ${ctx.modsById.get(id)?.name || id}...`);
     deleteModFiles(ctx.kspPath, info.installed_files || []);
+    const disabledDir = path.join(ctx.kspPath, 'Orbit', 'disabled', id);
+    if (fs.existsSync(disabledDir)) {
+      try { fs.rmSync(disabledDir, { recursive: true, force: true }); } catch {}
+    }
     delete inst[id];
   }
   writeOrbitRegistry(ctx.kspPath, reg);
 
   await runNativeInstall(list, ctx);
 
-  // Restore original auto_installed flags
+  // Restore original auto_installed & pinned flags
   const regAfter = readOrbitRegistry(ctx.kspPath);
-  for (const [id, wasAuto] of autoFlags.entries()) {
+  for (const [id, meta] of savedMeta.entries()) {
     if (regAfter.installed_modules[id]) {
-      regAfter.installed_modules[id].auto_installed = wasAuto;
+      regAfter.installed_modules[id].auto_installed = meta.auto_installed;
+      regAfter.installed_modules[id].pinned = meta.pinned;
     }
   }
   writeOrbitRegistry(ctx.kspPath, regAfter);
+}
+
+// ---------- Quick Enable / Disable & Version Pinning ----------
+
+function toggleModEnabled(modId, enabled, kspPath) {
+  const reg = readOrbitRegistry(kspPath);
+  const info = reg.installed_modules?.[modId];
+  if (!info) throw new Error(`Mod "${modId}" is not installed.`);
+
+  const wantDisabled = !enabled;
+  if (Boolean(info.disabled) === wantDisabled) {
+    return { modId, disabled: wantDisabled, movedCount: 0 };
+  }
+
+  const stashRoot = path.resolve(path.join(kspPath, 'Orbit', 'disabled', modId));
+  const kspAbs = path.resolve(kspPath);
+  const gameDataAbs = path.resolve(path.join(kspPath, 'GameData'));
+  let movedCount = 0;
+
+  if (wantDisabled) {
+    fs.mkdirSync(stashRoot, { recursive: true });
+    for (const rel of (info.installed_files || [])) {
+      const src = path.resolve(path.join(kspPath, rel));
+      const dest = path.resolve(path.join(stashRoot, rel));
+      if (!src.startsWith(kspAbs) || !dest.startsWith(stashRoot)) continue;
+      if (fs.existsSync(src) && fs.statSync(src).isFile()) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.renameSync(src, dest);
+        pruneEmptyDirs(path.dirname(src), gameDataAbs);
+        movedCount++;
+      }
+    }
+    info.disabled = true;
+  } else {
+    for (const rel of (info.installed_files || [])) {
+      const src = path.resolve(path.join(stashRoot, rel));
+      const dest = path.resolve(path.join(kspPath, rel));
+      if (!src.startsWith(stashRoot) || !dest.startsWith(kspAbs)) continue;
+      if (fs.existsSync(src) && fs.statSync(src).isFile()) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (fs.existsSync(dest)) fs.unlinkSync(dest);
+        fs.renameSync(src, dest);
+        movedCount++;
+      }
+    }
+    try {
+      if (fs.existsSync(stashRoot)) fs.rmSync(stashRoot, { recursive: true, force: true });
+    } catch {}
+    info.disabled = false;
+  }
+
+  writeOrbitRegistry(kspPath, reg);
+  return { modId, disabled: wantDisabled, movedCount };
+}
+
+function setModPinned(modId, pinned, kspPath) {
+  const reg = readOrbitRegistry(kspPath);
+  const info = reg.installed_modules?.[modId];
+  if (!info) throw new Error(`Mod "${modId}" is not installed.`);
+  info.pinned = Boolean(pinned);
+  writeOrbitRegistry(kspPath, reg);
+  return { modId, pinned: info.pinned };
+}
+
+function getModPrimaryFolder(installedFiles) {
+  for (const rel of (installedFiles || [])) {
+    const norm = String(rel).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (norm.toLowerCase().startsWith('gamedata/')) {
+      const rest = norm.slice('gamedata/'.length);
+      const parts = rest.split('/');
+      if (parts.length >= 2 && parts[0]) return parts[0];
+    }
+  }
+  return '';
 }
 
 module.exports = {
@@ -844,4 +1121,7 @@ module.exports = {
   runNativeInstall,
   runNativeRemove,
   runNativeUpgrade,
+  toggleModEnabled,
+  setModPinned,
+  getModPrimaryFolder,
 };

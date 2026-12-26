@@ -20,9 +20,18 @@
           </button>
           <div class="profile-menu hidden" id="top-profile-menu"></div>
         </div>
+        <button class="cmd-trigger-pill" id="btn-cmd-palette" title="Open Command Palette (Ctrl+K)">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+          <span>Quick Search &amp; Actions...</span>
+          <kbd>Ctrl K</kbd>
+        </button>
       </div>
 
       <div class="titlebar-right">
+        <button class="top-pill ghost-pill hidden" id="btn-open-queue" title="Open Download Queue">
+          <span>⬇ Queue</span>
+          <span class="queue-pill-count" id="top-queue-count">0</span>
+        </button>
         <button class="top-pill update-app-pill hidden" id="btn-app-update" title="A new version of Orbit is available on GitHub!">
           <span>⬆ Update Orbit</span>
         </button>
@@ -62,9 +71,9 @@
 
         <nav class="nav-group">
           <div class="nav-label">General</div>
-          <button class="nav-item active" data-view="dashboard" title="Mission Control">
+          <button class="nav-item active" data-view="dashboard" title="Dashboard">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
-            <span class="nav-text">Mission Control</span>
+            <span class="nav-text">Dashboard</span>
           </button>
           <button class="nav-item" data-view="profiles" title="Profiles">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
@@ -102,6 +111,10 @@
 
         <nav class="nav-group">
           <div class="nav-label">Tools</div>
+          <button class="nav-item" data-view="doctor" title="Crash &amp; Freeze Doctor">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+            <span class="nav-text">Crash Doctor</span>
+          </button>
           <button class="nav-item" data-view="files" title="GameData Folder">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span class="nav-text">GameData Folder</span>
@@ -185,13 +198,17 @@
             <span class="result-count" id="result-count">Loading...</span>
           </div>
           <div class="section-actions">
+            <button class="btn secondary hidden" id="btn-bulk-mode">☑ Select Multiple</button>
+            <button class="btn primary hidden" id="btn-rescan-doctor">↻ Re-Scan Logs</button>
             <button class="btn primary hidden" id="btn-submit-modpack">+ Submit Your Modpack</button>
             <button class="btn secondary hidden" id="btn-refresh-modpacks">↻ Refresh</button>
             <button class="btn secondary hidden" id="btn-open-explorer">Open in File Explorer ↗</button>
             <button class="btn primary hidden" id="btn-save-profile">+ Save Current Setup</button>
             <button class="btn secondary hidden" id="btn-clean-slate">✦ New Clean Slate</button>
+            <button class="btn secondary hidden" id="btn-import-code">⚡ Import Share Code</button>
+            <button class="btn secondary hidden" id="btn-save-backups">🛡 Save Backups</button>
             <button class="btn secondary hidden" id="btn-import-profile">Import .ckan</button>
-            <input type="file" id="import-file-input" accept=".ckan,.json" class="hidden" />
+            <input type="file" id="import-file-input" accept=".ckan,.json,.orbitpack" class="hidden" />
             <button class="btn primary hidden" id="btn-upgrade-all">Upgrade All</button>
             <button class="btn primary hidden" id="btn-apply-queue">
               <span id="queue-label">Apply Queue</span>
@@ -276,12 +293,13 @@
                     <span id="telem-free-space">Free: —</span>
                   </div>
                   <div class="telem-bar"><div class="telem-bar-fill" id="telem-bar-fill" style="width:12%"></div></div>
+                  <div class="telem-hw-row" id="telem-hw-row">Detecting graphics card...</div>
                 </div>
 
                 <div class="mc-quick-tools">
+                  <button class="btn secondary sm" data-jump-view="doctor">🩺 Crash Doctor</button>
                   <button class="btn secondary sm" data-jump-view="files">📁 GameData Explorer</button>
                   <button class="btn secondary sm" id="mc-sync-btn">↻ Sync Mod Catalog</button>
-                  <button class="btn secondary sm" data-jump-view="modpacks">📦 Modpacks Hub</button>
                   <button class="btn secondary sm" id="mc-check-app-btn">⬆ Check Orbit Update</button>
                 </div>
               </div>
@@ -316,8 +334,8 @@
   </div>
 
   <!-- Detail Slide-Over Drawer -->
-  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
-  <aside class="drawer hidden" id="detail-drawer">
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="drawer" id="detail-drawer">
     <div class="drawer-header">
       <div>
         <div class="drawer-badges" id="detail-badges"></div>
@@ -335,10 +353,12 @@
     <div class="activity-header" id="activity-toggle">
       <div class="activity-left">
         <span class="spinner" id="activity-spinner"></span>
-        <span class="activity-title" id="activity-title">Running CKAN...</span>
+        <span class="activity-title" id="activity-title">Running Orbit...</span>
         <span class="activity-pct" id="activity-pct">0%</span>
       </div>
       <div class="activity-right">
+        <button class="btn ghost sm hidden" id="activity-queue-btn" title="View parallel download queue">Queue</button>
+        <button class="btn danger sm hidden" id="activity-cancel" title="Cancel current download/install">Cancel</button>
         <span class="activity-hint" id="activity-expand-label">Show Log ▲</span>
         <button class="icon-btn small hidden" id="activity-close" title="Dismiss">✕</button>
       </div>
@@ -347,6 +367,53 @@
       <div class="progress-fill" id="progress-fill" style="width:0%"></div>
     </div>
     <pre class="activity-log hidden" id="activity-log"></pre>
+  </div>
+
+  <!-- Parallel Download Queue Slide-Out Drawer -->
+  <div class="drawer-backdrop" id="queue-backdrop"></div>
+  <aside class="drawer" id="queue-drawer">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-badges"><span class="pill installed">Parallel Engine</span></div>
+        <h2>Download Queue</h2>
+        <div class="drawer-author" id="queue-drawer-sub">No active downloads</div>
+      </div>
+      <button class="icon-btn" id="queue-drawer-close" title="Close">✕</button>
+    </div>
+    <div class="drawer-body" id="queue-drawer-body">
+      <div class="empty-state"><h3>Queue is empty</h3><p>Start installing a mod or modpack to track parallel downloads here.</p></div>
+    </div>
+    <div class="drawer-footer" id="queue-drawer-footer">
+      <button class="btn danger full hidden" id="queue-drawer-cancel">✕ Cancel Active Job</button>
+      <button class="btn secondary full" id="queue-drawer-done">Close</button>
+    </div>
+  </aside>
+
+  <!-- Bulk Select Floating Action Bar -->
+  <div class="bulk-bar hidden" id="bulk-bar">
+    <div class="bulk-bar-left">
+      <strong id="bulk-count">0 selected</strong>
+      <button class="btn ghost sm" id="bulk-select-page">Select Page</button>
+      <button class="btn ghost sm" id="bulk-clear">Clear</button>
+    </div>
+    <div class="bulk-bar-actions" id="bulk-actions"></div>
+  </div>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <div class="cmd-backdrop hidden" id="cmd-backdrop">
+    <div class="cmd-palette" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="cmd-input-wrap">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input type="text" id="cmd-input" placeholder="Type a command, profile, or search 3,900+ mods..." autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div class="cmd-results" id="cmd-results"></div>
+      <div class="cmd-footer">
+        <span>↑↓ Navigate</span>
+        <span>↵ Run</span>
+        <span>ESC Close</span>
+      </div>
+    </div>
   </div>
 
   <!-- Conflict / Alert / Profile Modal -->

@@ -1,7 +1,7 @@
 // Orbit v2.0 — Modern CKAN Frontend
 
 const uiState = {
-  view: 'dashboard', // 'dashboard' | 'installed' | 'browse' | 'updates' | 'profiles'
+  view: 'dashboard', // 'dashboard' | 'installed' | 'browse' | 'updates' | 'profiles' | 'modpacks' | 'files' | 'doctor' | 'settings'
   q: '',
   tag: 'all',
   dashTag: 'graphics',
@@ -15,6 +15,12 @@ const uiState = {
   busy: false,
   queueInstall: new Set(),
   queueRemove: new Set(),
+  bulkMode: false,
+  bulkSelected: new Set(),
+  currentItems: [],
+  activeJobId: null,
+  activeQueue: [],
+  hardware: null,
   openDetailId: null,
   featuredMods: [],
   featuredIdx: 0,
@@ -22,6 +28,7 @@ const uiState = {
   profilesCache: [],
   filePath: '',
   modpacksCache: [],
+  detectedVisuals: null,
   modpackFilter: 'all',
   modpacksRepo: '345Lith/orbit-mod-manager',
 };
@@ -67,6 +74,15 @@ function fmtDuration(sec, exactSubMin = false) {
   return remS > 0 ? `${mins}m ${remS}s` : `${mins}m`;
 }
 
+function fmtPlaytime(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  if (s < 60) return '';
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  if (hrs > 0) return `${hrs}h ${mins}m played`;
+  return `${mins}m played`;
+}
+
 function fmtDate(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -99,6 +115,14 @@ function switchView(view, opts = {}) {
       t.classList.toggle('active', t.dataset.tag === uiState.tag);
     });
   }
+  if (opts.filePath !== undefined) {
+    uiState.filePath = opts.filePath;
+  }
+  if (view !== 'installed' && view !== 'browse') {
+    uiState.bulkMode = false;
+    uiState.bulkSelected.clear();
+    renderBulkBar();
+  }
   uiState.page = 1;
   document.querySelectorAll('.nav-item[data-view]').forEach(b => {
     b.classList.toggle('active', b.dataset.view === view);
@@ -106,7 +130,7 @@ function switchView(view, opts = {}) {
 
   const isDash = view === 'dashboard';
   const isModList = view === 'installed' || view === 'browse';
-  const hideTopbar = isDash || view === 'settings';
+  const hideTopbar = isDash || view === 'settings' || view === 'doctor';
   $('dashboard-view').classList.toggle('hidden', !isDash);
   $('list-view-wrap').classList.toggle('hidden', isDash);
   $('main-topbar').classList.toggle('hidden', hideTopbar);
@@ -176,6 +200,15 @@ async function fetchStatus() {
 
   $('top-profile-name').textContent = s.activeProfileName || 'Custom Setup';
 
+  if (s.hardware) {
+    uiState.hardware = s.hardware;
+    const hwEl = $('telem-hw-row');
+    if (hwEl) {
+      const vramTxt = s.hardware.vramGB ? `${s.hardware.vramGB} GB` : `${s.hardware.totalRamGB} GB RAM`;
+      hwEl.innerHTML = `<span>Graphics: ${esc(s.hardware.gpuName)} (${esc(vramTxt)})</span><span>${esc(s.hardware.tier)}</span>`;
+    }
+  }
+
   // Keep Mission Control hero synced live
   const mcTitle = $('mc-profile-title');
   if (mcTitle) {
@@ -183,11 +216,17 @@ async function fetchStatus() {
     $('mc-status-text').textContent = s.kspRunning
       ? `FLIGHT IN PROGRESS · KSP ${s.kspVersion}`
       : `READY FOR LAUNCH · KSP ${s.kspVersion}`;
-    $('mc-profile-sub').textContent = `${mainModCount} active mods · ${fmtBytes(s.gameDataSize)} GameData · ${s.switchMode === 'instant' ? 'Instant Swap enabled' : 'Space-Saving mode'}`;
+    const pt = fmtPlaytime(s.activeProfilePlaytimeSec);
+    const disabledNote = s.disabledCount ? ` · ${s.disabledCount} paused` : '';
+    $('mc-profile-sub').textContent = `${mainModCount} active mods${disabledNote} · ${fmtBytes(s.gameDataSize)} GameData · ${s.switchMode === 'instant' ? 'Instant Swap' : 'Space-Saving'}${pt ? ` · ${pt}` : ''}`;
     $('mc-kill-btn').classList.toggle('hidden', !s.kspRunning);
   }
 
   if (s.activeJob && !uiState.busy) {
+    if (s.activeJob.queue) {
+      uiState.activeQueue = s.activeJob.queue;
+      renderQueueDrawer();
+    }
     attachJobStream(s.activeJob.id, s.activeJob.title);
   }
   return s;
@@ -203,6 +242,7 @@ async function loadDashboard() {
       fetch('/api/settings'),
     ]);
     const { profiles = [] } = await profRes.json();
+    uiState.profilesCache = profiles;
     const { packs = [] } = await packRes.json();
     const settings = await setRes.json();
 
@@ -271,6 +311,7 @@ async function fetchMods() {
   if (uiState.view === 'profiles') return fetchProfiles();
   if (uiState.view === 'modpacks') return fetchModpacksView(false);
   if (uiState.view === 'files') return fetchFiles(uiState.filePath);
+  if (uiState.view === 'doctor') return fetchCrashDoctorView();
   if (uiState.view === 'settings') return fetchSettingsView();
   if (uiState.view === 'dashboard') return loadDashboard();
 
@@ -294,6 +335,7 @@ async function fetchMods() {
     uiState.page = data.page;
     uiState.pages = data.pages;
     uiState.total = data.total;
+    uiState.currentItems = data.items || [];
 
     renderMods(data.items);
     renderPagination();
@@ -311,6 +353,7 @@ function updateHeaderBar() {
     profiles: 'Modpack Profiles',
     modpacks: 'Modpacks Hub',
     files: 'GameData Explorer',
+    doctor: 'Crash & Freeze Doctor',
     settings: 'Launcher Settings',
   };
   $('view-title').textContent = titles[uiState.view] || 'Mods';
@@ -320,23 +363,32 @@ function updateHeaderBar() {
       ? `${uiState.total} verified modpack${uiState.total === 1 ? '' : 's'}`
       : uiState.view === 'files'
         ? `${uiState.total} item${uiState.total === 1 ? '' : 's'}`
-        : uiState.view === 'settings'
-          ? 'Performance & storage preferences'
-          : `${uiState.total.toLocaleString()} mod${uiState.total === 1 ? '' : 's'}`;
+        : uiState.view === 'doctor'
+          ? 'Automatic KSP log, GPU & shader diagnostics'
+          : uiState.view === 'settings'
+            ? 'Performance, saves, launch flags & theme preferences'
+            : `${uiState.total.toLocaleString()} mod${uiState.total === 1 ? '' : 's'}`;
 
   const isProfiles = uiState.view === 'profiles';
   const isModpacks = uiState.view === 'modpacks';
   const isFiles = uiState.view === 'files';
+  const isDoctor = uiState.view === 'doctor';
   const isSettings = uiState.view === 'settings';
+  const isModList = uiState.view === 'installed' || uiState.view === 'browse';
   $('toggle-compat-wrap').style.display = uiState.view === 'browse' ? 'inline-flex' : 'none';
   $('toggle-auto-wrap').style.display = uiState.view === 'installed' ? 'inline-flex' : 'none';
-  $('sort-dropdown').style.display = (isProfiles || isModpacks || isFiles || isSettings) ? 'none' : '';
-  document.querySelector('.segmented').style.display = (isProfiles || isModpacks || isFiles || isSettings) ? 'none' : 'inline-flex';
+  $('sort-dropdown').style.display = (isProfiles || isModpacks || isFiles || isDoctor || isSettings) ? 'none' : '';
+  document.querySelector('.segmented').style.display = (isProfiles || isModpacks || isFiles || isDoctor || isSettings) ? 'none' : 'inline-flex';
+  $('btn-bulk-mode').classList.toggle('hidden', !isModList);
+  $('btn-bulk-mode').textContent = uiState.bulkMode ? '✕ Exit Select Mode' : '☑ Select Multiple';
+  $('btn-rescan-doctor').classList.toggle('hidden', !isDoctor);
   $('btn-submit-modpack').classList.toggle('hidden', !isModpacks);
   $('btn-refresh-modpacks').classList.toggle('hidden', !isModpacks);
   $('btn-open-explorer').classList.toggle('hidden', !isFiles);
   $('btn-save-profile').classList.toggle('hidden', !isProfiles);
   $('btn-clean-slate').classList.toggle('hidden', !isProfiles);
+  $('btn-import-code').classList.toggle('hidden', !isProfiles);
+  $('btn-save-backups').classList.toggle('hidden', !isProfiles);
   $('btn-import-profile').classList.toggle('hidden', !isProfiles);
   $('btn-upgrade-all').classList.toggle('hidden', !(uiState.view === 'updates' && uiState.total > 0));
 
@@ -412,15 +464,18 @@ function renderMods(items) {
 
   container.innerHTML = items.map((m, idx) => {
     const isQueued = uiState.queueInstall.has(m.id) || uiState.queueRemove.has(m.id);
-    const stagger = Math.min(idx, 12);
+    const isBulkSel = uiState.bulkSelected.has(m.id);
+    const stagger = Math.min(idx, 10);
     const pills = [];
-    if (m.hasUpdate) pills.push(`<span class="pill update">Update</span>`);
+    if (m.disabled) pills.push(`<span class="pill disabled-pill">Paused</span>`);
+    else if (m.hasUpdate) pills.push(`<span class="pill update">Update</span>`);
     else if (m.installed && m.autoInstalled) pills.push(`<span class="pill dep">Dep</span>`);
     else if (m.installed) pills.push(`<span class="pill installed">Installed</span>`);
     else if (m.installedConflicts && m.installedConflicts.length) {
       const names = m.installedConflicts.map(c => c.name).join(', ');
       pills.push(`<span class="pill incompat" title="Conflicts with: ${esc(names)}">⚠ Conflict</span>`);
     }
+    if (m.pinned) pills.push(`<span class="pill pinned-pill" title="Version locked — skipped by Upgrade All">🔒</span>`);
     if (!m.compatible) pills.push(`<span class="pill incompat">${esc(m.kspVersion)}</span>`);
 
     let actionHtml = '';
@@ -428,21 +483,28 @@ function renderMods(items) {
       actionHtml = `<button class="btn amber sm" data-action="upgrade" data-id="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>Update</button>`;
     } else if (m.installed) {
       const qLabel = uiState.queueRemove.has(m.id) ? 'Queued −' : 'Remove';
-      actionHtml = `<button class="btn ${uiState.queueRemove.has(m.id) ? 'secondary' : 'danger'} sm" data-action="remove" data-id="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>${qLabel}</button>`;
+      const toggleBtn = `<button class="btn ghost sm" data-toggle-mod="${esc(m.id)}" data-next-enabled="${m.disabled ? '1' : '0'}" title="${m.disabled ? 'Re-enable mod' : 'Temporarily disable mod without deleting'}">${m.disabled ? '▶' : '⏸'}</button>`;
+      actionHtml = `${toggleBtn}<button class="btn ${uiState.queueRemove.has(m.id) ? 'secondary' : 'danger'} sm" data-action="remove" data-id="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>${qLabel}</button>`;
     } else {
       const qLabel = uiState.queueInstall.has(m.id) ? 'Queued +' : 'Install';
       actionHtml = `<button class="btn ${uiState.queueInstall.has(m.id) ? 'secondary' : 'primary'} sm" data-action="install" data-id="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>${qLabel}</button>`;
     }
 
-    const queueBtn = !m.hasUpdate
+    const queueBtn = !m.hasUpdate && !uiState.bulkMode
       ? `<button class="btn ghost sm" title="Add/remove from batch queue" data-queue="${m.installed ? 'remove' : 'install'}" data-id="${esc(m.id)}">${isQueued ? '✓' : '+'}</button>`
       : '';
 
+    const bulkCheckHtml = uiState.bulkMode
+      ? `<div class="bulk-check" aria-hidden="true">${isBulkSel ? '✓' : ''}</div>`
+      : '';
+
     return `
-      <article class="mod-card card-enter ${isQueued ? 'queued' : ''}" style="--stagger:${stagger}" data-open="${esc(m.id)}">
+      <article class="mod-card card-enter ${isQueued ? 'queued' : ''} ${m.disabled ? 'is-disabled' : ''} ${isBulkSel ? 'bulk-selected' : ''}" style="--stagger:${stagger}" data-open="${esc(m.id)}">
+        ${uiState.layout === 'list' ? bulkCheckHtml : ''}
         <div class="mod-banner">
+          ${uiState.layout !== 'list' ? bulkCheckHtml : ''}
           <div class="mod-banner-fallback">${fallbackIconForMod(m.tags)}</div>
-          <img data-thumb-id="${esc(m.id)}" alt="" loading="lazy" />
+          <img data-thumb-id="${esc(m.id)}" alt="" loading="lazy" draggable="false" />
           <div class="mod-banner-pills">${pills.join('')}</div>
         </div>
         <div class="mod-card-body">
@@ -477,7 +539,26 @@ function renderMods(items) {
   }
 
   container.querySelectorAll('.mod-card').forEach(card => {
-    card.addEventListener('click', e => {
+    card.addEventListener('click', async e => {
+      const id = card.dataset.open;
+      if (uiState.bulkMode) {
+        e.stopPropagation();
+        if (uiState.bulkSelected.has(id)) uiState.bulkSelected.delete(id);
+        else uiState.bulkSelected.add(id);
+        card.classList.toggle('bulk-selected', uiState.bulkSelected.has(id));
+        const chk = card.querySelector('.bulk-check');
+        if (chk) chk.textContent = uiState.bulkSelected.has(id) ? '✓' : '';
+        renderBulkBar();
+        return;
+      }
+      const toggleBtn = e.target.closest('[data-toggle-mod]');
+      if (toggleBtn) {
+        e.stopPropagation();
+        const modId = toggleBtn.dataset.toggleMod;
+        const enabled = toggleBtn.dataset.nextEnabled === '1';
+        await toggleSingleMod(modId, enabled);
+        return;
+      }
       const actionBtn = e.target.closest('[data-action]');
       if (actionBtn) {
         e.stopPropagation();
@@ -487,15 +568,17 @@ function renderMods(items) {
       const qBtn = e.target.closest('[data-queue]');
       if (qBtn) {
         e.stopPropagation();
-        const id = qBtn.dataset.id;
+        const qid = qBtn.dataset.id;
         const set = qBtn.dataset.queue === 'install' ? uiState.queueInstall : uiState.queueRemove;
-        if (set.has(id)) set.delete(id); else set.add(id);
+        if (set.has(qid)) set.delete(qid); else set.add(qid);
         fetchMods();
         return;
       }
-      openModDetail(card.dataset.open);
+      openModDetail(id);
     });
   });
+
+  renderBulkBar();
 }
 
 // ---------- Pagination ----------
@@ -590,7 +673,9 @@ async function openModDetail(id) {
   $('detail-author').textContent = `by ${m.author}  ·  ${m.id}`;
 
   const badges = [];
-  if (m.installed) badges.push(`<span class="pill installed">Installed ${esc(m.installedVersion)}</span>`);
+  if (m.disabled) badges.push(`<span class="pill disabled-pill">Paused</span>`);
+  else if (m.installed) badges.push(`<span class="pill installed">Installed ${esc(m.installedVersion)}</span>`);
+  if (m.pinned) badges.push(`<span class="pill pinned-pill">🔒 Pinned</span>`);
   if (m.autoInstalled) badges.push(`<span class="pill dep">Auto-Dependency</span>`);
   if (m.hasUpdate) badges.push(`<span class="pill update">Update → ${esc(m.version)}</span>`);
   if (!m.compatible) badges.push(`<span class="pill incompat">KSP ${esc(m.kspVersion)}</span>`);
@@ -615,8 +700,17 @@ async function openModDetail(id) {
     }
   }
 
+  const installedTools = m.installed ? `
+    <div class="detail-quick-row">
+      <button class="btn secondary sm" id="detail-toggle-enable">${m.disabled ? '▶ Enable Mod' : '⏸ Disable Mod'}</button>
+      <button class="btn secondary sm" id="detail-toggle-pin">${m.pinned ? '🔓 Unpin Version' : '🔒 Pin Version'}</button>
+      ${m.modFolder ? `<button class="btn secondary sm" id="detail-open-gd">📁 Browse Folder</button>` : ''}
+    </div>
+  ` : '';
+
   $('detail-body').innerHTML = `
     <div class="detail-banner hidden" id="detail-banner-wrap"><img id="detail-banner-img" alt="" /></div>
+    ${installedTools}
     <div class="drawer-desc">${esc(m.description || m.abstract || 'No description provided.')}</div>
     <div class="meta-grid">
       <div class="meta-box"><div class="meta-label">Latest Version</div><div class="meta-val">${esc(m.version)}</div></div>
@@ -627,12 +721,32 @@ async function openModDetail(id) {
       <div class="meta-box"><div class="meta-label">Released</div><div class="meta-val">${fmtDate(m.releaseDate)}</div></div>
     </div>
     ${m.tags.length ? `<div class="rel-section"><h4>Tags</h4><div class="card-tags">${m.tags.map(t => `<span class="mini-tag">${esc(t)}</span>`).join('')}</div></div>` : ''}
-    ${relBlock('Dependencies', m.dependsInfo)}
+    ${relBlock('Depends On', m.dependsInfo)}
+    ${relBlock('Required By', m.requiredByInfo)}
     ${relBlock('Recommends', m.recommendsInfo)}
     ${relBlock('Suggests', m.suggestsInfo)}
     ${relBlock('Conflicts', m.conflictsInfo, 'conflict')}
     ${links.length ? `<div class="rel-section"><h4>Links</h4><div class="links-row">${links.join('')}</div></div>` : ''}
   `;
+
+  $('detail-toggle-enable')?.addEventListener('click', () => toggleSingleMod(m.id, Boolean(m.disabled)));
+  $('detail-toggle-pin')?.addEventListener('click', async () => {
+    const r = await fetch(`/api/mods/${encodeURIComponent(m.id)}/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: !m.pinned }),
+    });
+    if (r.ok) {
+      toast(m.pinned ? `Unlocked ${m.name} version` : `🔒 Pinned ${m.name} at ${m.installedVersion}`, 'ok');
+      await fetchStatus();
+      await fetchMods();
+      openModDetail(m.id);
+    }
+  });
+  $('detail-open-gd')?.addEventListener('click', () => {
+    closeDetail();
+    switchView('files', { filePath: m.modFolder });
+  });
 
   $('detail-body').querySelectorAll('[data-jump]').forEach(btn => {
     btn.addEventListener('click', () => openModDetail(btn.dataset.jump));
@@ -648,8 +762,10 @@ async function openModDetail(id) {
   $('detail-remove')?.addEventListener('click', () => runCkanAction('remove', [m.id]));
   $('detail-upgrade')?.addEventListener('click', () => runCkanAction('upgrade', [m.id]));
 
-  $('drawer-backdrop').classList.remove('hidden');
-  $('detail-drawer').classList.remove('hidden');
+  requestAnimationFrame(() => {
+    $('drawer-backdrop').classList.add('open');
+    $('detail-drawer').classList.add('open');
+  });
 
   // Lazy-load banner screenshot for Detail Drawer
   (async () => {
@@ -669,8 +785,8 @@ async function openModDetail(id) {
 
 function closeDetail() {
   uiState.openDetailId = null;
-  $('drawer-backdrop').classList.add('hidden');
-  $('detail-drawer').classList.add('hidden');
+  $('drawer-backdrop').classList.remove('open');
+  $('detail-drawer').classList.remove('open');
 }
 
 function fileIconFor(entry) {
@@ -857,7 +973,7 @@ function renderProfiles(profiles) {
     return;
   }
 
-  container.innerHTML = profiles.map(p => {
+  container.innerHTML = profiles.map((p, idx) => {
     const diff = p.diff || {};
     const isActive = Boolean(diff.isExactMatch);
     const previewMods = (p.allMods || []).filter(m => !m.autoInstalled).slice(0, 8);
@@ -871,7 +987,7 @@ function renderProfiles(profiles) {
     }
 
     return `
-      <article class="profile-card ${isActive ? 'active-profile' : ''}" style="--prof-color:${esc(p.color || '#7dd3fc')}">
+      <article class="profile-card card-enter ${isActive ? 'active-profile' : ''}" style="--prof-color:${esc(p.color || '#7dd3fc')};--stagger:${Math.min(idx, 8)}">
         <div class="profile-head">
           <div>
             <div class="profile-title">${esc(p.name)}</div>
@@ -883,6 +999,7 @@ function renderProfiles(profiles) {
           <span>${p.explicitCount ?? (p.mods || []).length} mod${(p.explicitCount ?? (p.mods || []).length) === 1 ? '' : 's'}</span>
           <span>${fmtBytes(p.totalSize)}</span>
           <span>KSP ${esc(p.kspVersion || '1.12.5')}</span>
+          ${fmtPlaytime(p.playtimeSec) ? `<span>⏱ ${esc(fmtPlaytime(p.playtimeSec))}</span>` : ''}
         </div>
         <div class="profile-mods-preview">
           ${previewMods.length
@@ -896,6 +1013,7 @@ function renderProfiles(profiles) {
             ? `<button class="btn secondary sm" disabled>✓ Currently Active</button>`
             : `<button class="btn primary sm" data-prof-switch="${esc(p.id)}" ${uiState.busy ? 'disabled' : ''}>Switch to Profile</button>`
           }
+          <button class="btn secondary sm" data-prof-share="${esc(p.id)}" title="Generate 1-click Discord share code (ORBIT1:...)">⚡ Share Code</button>
           <button class="btn secondary sm" data-prof-edit="${esc(p.id)}" title="Rename profile or edit description and color">Rename</button>
           <button class="btn secondary sm" data-prof-update="${esc(p.id)}" title="Overwrite this profile with your currently installed mods">Update</button>
           <a class="btn ghost sm" href="/api/profiles/${encodeURIComponent(p.id)}/export" download="${esc(p.id)}.ckan">Export</a>
@@ -909,6 +1027,13 @@ function renderProfiles(profiles) {
     btn.addEventListener('click', () => {
       const p = profiles.find(x => x.id === btn.dataset.profSwitch);
       if (p) openSwitchProfileModal(p);
+    });
+  });
+
+  container.querySelectorAll('[data-prof-share]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const p = profiles.find(x => x.id === btn.dataset.profShare);
+      if (p) openShareCodeModal(p);
     });
   });
 
@@ -1177,6 +1302,7 @@ async function fetchModpacksView(force = false) {
   const res = await fetch(`/api/modpacks${force ? '?force=1' : ''}`);
   const data = await res.json();
   uiState.modpacksCache = data.packs || [];
+  uiState.detectedVisuals = data.detectedVisuals || null;
   if (data.repo) uiState.modpacksRepo = data.repo;
   renderModpacksView();
 }
@@ -1219,8 +1345,8 @@ function renderModpacksView() {
       `).join('')}
     </div>
     <div class="profiles-grid" id="modpacks-grid">
-      ${packs.length ? packs.map(p => `
-        <article class="profile-card" style="--prof-color:${esc(p.color)}">
+      ${packs.length ? packs.map((p, idx) => `
+        <article class="profile-card card-enter" style="--prof-color:${esc(p.color)};--stagger:${Math.min(idx, 8)}">
           <div class="profile-head">
             <div>
               <div class="profile-title">${esc(p.name)}</div>
@@ -1279,31 +1405,67 @@ function renderModpacksView() {
     btn.addEventListener('click', async () => {
       const pack = uiState.modpacksCache.find(x => x.id === btn.dataset.mpInstall);
       if (!pack) return;
-      $('modal-icon').textContent = '📦';
-      $('modal-title').textContent = `Install "${pack.name}"?`;
-      $('modal-sub').textContent = `${pack.modCount} verified mods (${fmtBytes(pack.totalSize)}) · Saved automatically as a Profile.`;
-      $('modal-body').innerHTML = `
-        <div class="modal-note">
-          <strong>100% Verified Safe:</strong> Orbit only downloads official mods from the verified CKAN-meta catalog with SHA-256 checks — never arbitrary files. Your current setup is safe if you saved it as a Profile first!
-        </div>
-      `;
-      $('modal-footer').innerHTML = `
-        <button class="btn secondary" id="modal-cancel">Cancel</button>
-        <button class="btn primary" id="modal-go-mp">Install Modpack</button>
-      `;
-      $('modal-cancel').addEventListener('click', closeModal);
-      $('modal-go-mp').addEventListener('click', async () => {
-        closeModal();
-        const r = await fetch('/api/modpacks/install', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ packId: pack.id, saveOnly: false }),
+      const isVisualPack = String(pack.category || '').toLowerCase() === 'visuals';
+      const vis = uiState.detectedVisuals;
+      const canCombine = !isVisualPack && vis && vis.count > 0;
+      let combineVisuals = canCombine;
+
+      const renderInstallModal = () => {
+        $('modal-icon').textContent = '📦';
+        $('modal-title').textContent = `Install "${pack.name}"?`;
+        $('modal-sub').textContent = `${pack.modCount} verified mods (${fmtBytes(pack.totalSize)}) · Saved automatically as a Profile.`;
+        $('modal-body').innerHTML = `
+          ${canCombine ? `
+            <div class="prof-pick-list" id="mp-combine-choice">
+              <button type="button" class="prof-pick-item ${combineVisuals ? 'selected' : ''}" id="mp-opt-combine">
+                <div class="prof-pick-left">
+                  <span style="font-size:18px;">✨</span>
+                  <div>
+                    <div class="prof-pick-name">Combine with your ${esc(vis.label)}</div>
+                    <div class="prof-pick-meta">Keeps your ${vis.count} installed visual mods and adds ${esc(pack.name)} on top</div>
+                  </div>
+                </div>
+                <span class="pill installed">Recommended</span>
+              </button>
+              <button type="button" class="prof-pick-item ${!combineVisuals ? 'selected' : ''}" id="mp-opt-standalone">
+                <div class="prof-pick-left">
+                  <span style="font-size:18px;">📦</span>
+                  <div>
+                    <div class="prof-pick-name">Install Standalone Only</div>
+                    <div class="prof-pick-meta">Replaces your current mods with only ${esc(pack.name)}</div>
+                  </div>
+                </div>
+                <span class="mini-tag">Clean</span>
+              </button>
+            </div>
+          ` : ''}
+          <div class="modal-note">
+            <strong>100% Verified Safe:</strong> Orbit only downloads official mods from the verified mod catalog — never arbitrary files.
+          </div>
+        `;
+        $('modal-footer').innerHTML = `
+          <button class="btn secondary" id="modal-cancel">Cancel</button>
+          <button class="btn primary" id="modal-go-mp">${combineVisuals ? `Install Combined (${pack.name} + Visuals)` : 'Install Modpack'}</button>
+        `;
+
+        $('mp-opt-combine')?.addEventListener('click', () => { combineVisuals = true; renderInstallModal(); });
+        $('mp-opt-standalone')?.addEventListener('click', () => { combineVisuals = false; renderInstallModal(); });
+        $('modal-cancel').addEventListener('click', closeModal);
+        $('modal-go-mp').addEventListener('click', async () => {
+          closeModal();
+          const r = await fetch('/api/modpacks/install', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ packId: pack.id, saveOnly: false, combineVisuals }),
+          });
+          const d = await r.json();
+          if (!r.ok) return toast(d.error || 'Install failed', 'err');
+          if (d.alreadyActive) return toast(`"${d.profile.name}" is already installed & saved to Profiles!`, 'ok');
+          attachJobStream(d.jobId, d.title);
         });
-        const d = await r.json();
-        if (!r.ok) return toast(d.error || 'Install failed', 'err');
-        if (d.alreadyActive) return toast(`"${pack.name}" is already installed & saved to Profiles!`, 'ok');
-        attachJobStream(d.jobId, d.title);
-      });
+      };
+
+      renderInstallModal();
       $('modal-backdrop').classList.remove('hidden');
     });
   });
@@ -1383,8 +1545,12 @@ async function openSubmitModpackModal() {
 // ---------- Settings View ----------
 
 async function fetchSettingsView() {
-  const res = await fetch('/api/settings');
-  const s = await res.json();
+  const [setRes, savesRes] = await Promise.all([
+    fetch('/api/settings'),
+    fetch('/api/saves'),
+  ]);
+  const s = await setRes.json();
+  const savesData = savesRes.ok ? await savesRes.json() : { saves: [], backups: [] };
   uiState.page = 1;
   uiState.pages = 1;
   renderPagination();
@@ -1392,6 +1558,21 @@ async function fetchSettingsView() {
 
   const isInstant = s.switchMode === 'instant';
   const curTheme = currentThemeId || s.theme || 'orbital';
+  const hw = s.hardware || {};
+  const parallax = s.parallax || {};
+  const launchArgs = s.launchArgs || {};
+  const concurrency = s.downloadConcurrency || 3;
+  const isolateSaves = Boolean(s.isolateSaves);
+  const autoBackupSaves = s.autoBackupSaves !== false;
+
+  const buildLaunchPreview = () => {
+    const parts = ['KSP_x64.exe'];
+    if (launchArgs.borderless) parts.push('-popupwindow');
+    if (launchArgs.forceD3d11) parts.push('-force-d3d11');
+    if (launchArgs.customArgs?.trim()) parts.push(launchArgs.customArgs.trim());
+    return parts.join(' ');
+  };
+
   const container = $('mod-container');
   container.className = 'settings-wrap';
 
@@ -1407,6 +1588,107 @@ async function fetchSettingsView() {
           </button>
         `).join('')}
       </div>
+    </section>
+
+    <section class="settings-card">
+      <h2>Graphics Card Check</h2>
+      <p class="settings-sub">Orbit automatically detects your PC's graphics card and warns you before installing super heavy 4K texture packs that could freeze your game.</p>
+      <div class="storage-grid">
+        <div class="meta-box">
+          <div class="meta-label">Your Graphics Card</div>
+          <div class="meta-val">${esc(hw.gpuName || 'Unknown')}</div>
+        </div>
+        <div class="meta-box">
+          <div class="meta-label">Graphics Memory / PC Memory</div>
+          <div class="meta-val">${hw.vramGB ? `${hw.vramGB} GB Graphics` : '—'} · ${hw.totalRamGB || '—'} GB RAM</div>
+        </div>
+        <div class="meta-box">
+          <div class="meta-label">Best Visual Preset for Your PC</div>
+          <div class="meta-val" style="color:var(--accent)">${esc(hw.tier || '1080p Balanced')}</div>
+        </div>
+      </div>
+      <div class="modal-note">${esc(hw.recommendation || 'Orbit warns you before installing heavy texture packs that might freeze KSP.')}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="font-size:12.5px;color:var(--text-muted)">
+          ${parallax.installed
+            ? (parallax.tuned ? '✓ Parallax Continued is tuned for smooth 1080p gameplay.' : 'Parallax Continued is using default heavy settings.')
+            : 'Parallax Continued is not currently installed.'
+          }
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn secondary sm" id="btn-open-doctor-from-settings">🩺 Open Crash Doctor</button>
+          ${parallax.installed ? `<button class="btn primary sm" id="btn-tune-parallax-1080p">${parallax.tuned ? '↻ Re-Apply 1080p Safe Settings' : '⚡ Apply 1080p Safe Settings'}</button>` : ''}
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <h2>Download Speed</h2>
+      <p class="settings-sub">Download multiple mods at the same time instead of one by one. If a download drops, Orbit automatically tries again.</p>
+      <div class="setting-row">
+        <div>
+          <div class="setting-row-title">Mods Downloaded at Once</div>
+          <div class="setting-row-desc">Higher numbers finish big modpacks much faster (3 at once is recommended).</div>
+        </div>
+        <div class="concurrency-pills" id="concurrency-pills">
+          ${[1, 2, 3, 4].map(n => `<button type="button" class="concurrency-pill ${concurrency === n ? 'active' : ''}" data-conc="${n}">${n}x</button>`).join('')}
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <h2>Protect Your Saved Games</h2>
+      <p class="settings-sub">Keeps your KSP careers and rockets safe when you switch between modded and unmodded setups.</p>
+      <div class="setting-row">
+        <div>
+          <div class="setting-row-title">Auto-Backup Before Switching Profiles</div>
+          <div class="setting-row-desc">Automatically saves a copy of your KSP saves before changing modpacks, so you can restore them anytime (keeps your latest 12 backups).</div>
+        </div>
+        <button type="button" class="switch-btn ${autoBackupSaves ? 'on' : ''}" id="sw-auto-backup" aria-label="Toggle auto-backup saves"></button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-row-title">Separate Saves for Each Profile</div>
+          <div class="setting-row-desc">Gives every modpack profile its own saves folder, so switching to Vanilla won't let you accidentally load a modded save and lose your modded ships.</div>
+        </div>
+        <button type="button" class="switch-btn ${isolateSaves ? 'on' : ''}" id="sw-isolate-saves" aria-label="Toggle per-profile save isolation"></button>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="font-size:12.5px;color:var(--text-muted);font-family:var(--mono);">
+          ${savesData.saves.length} KSP save${savesData.saves.length === 1 ? '' : 's'} found · ${savesData.backups.length} backup${savesData.backups.length === 1 ? '' : 's'} stored
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn secondary sm" id="btn-settings-backup-now">🛡 Backup Saves Now</button>
+          <button class="btn secondary sm" id="btn-settings-manage-backups">Restore / Manage Backups</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <h2>KSP Launch Options</h2>
+      <p class="settings-sub">Extra options passed to Kerbal Space Program when you click Launch.</p>
+      <div class="setting-row">
+        <div>
+          <div class="setting-row-title">Borderless Windowed Mode (<code>-popupwindow</code>)</div>
+          <div class="setting-row-desc">Lets you Alt-Tab out of KSP instantly without your screen flashing black.</div>
+        </div>
+        <button type="button" class="switch-btn ${launchArgs.borderless ? 'on' : ''}" id="sw-borderless" aria-label="Toggle borderless fullscreen"></button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-row-title">Use DirectX 11 Graphics (<code>-force-d3d11</code>)</div>
+          <div class="setting-row-desc">Keeps visual mods like Deferred and Parallax running stably on Windows.</div>
+        </div>
+        <button type="button" class="switch-btn ${launchArgs.forceD3d11 ? 'on' : ''}" id="sw-d3d11" aria-label="Toggle force DirectX 11"></button>
+      </div>
+      <div class="form-field">
+        <label for="settings-custom-args">Extra Launch Flags (optional)</label>
+        <div style="display:flex;gap:8px;">
+          <input class="form-input" id="settings-custom-args" type="text" value="${esc(launchArgs.customArgs || '')}" placeholder="e.g. -single-instance" style="font-family:var(--mono);font-size:12.5px;" />
+          <button class="btn primary" id="btn-save-launch-args">Save</button>
+        </div>
+      </div>
+      <div class="full-path-pill" id="launch-preview">Launch command: ${esc(buildLaunchPreview())}</div>
     </section>
 
     <section class="settings-card">
@@ -1446,8 +1728,8 @@ async function fetchSettingsView() {
             <span>⚡ Instant Swap (Folder Swap)</span>
             ${isInstant ? `<span class="pill installed">Active</span>` : ''}
           </div>
-          <div class="mode-desc">Stashes each profile's extracted mod folders on the same drive and swaps them via instant NTFS directory rename. Switches in under 0.1 seconds!</div>
-          <div class="mode-tag">Uses extra SSD space · &lt; 0.1s switch</div>
+          <div class="mode-desc">Keeps each profile's mod folders saved on the same drive and swaps them instantly. Switches in under 0.1 seconds!</div>
+          <div class="mode-tag">Uses extra disk space · &lt; 0.1s switch</div>
         </button>
       </div>
     </section>
@@ -1489,6 +1771,76 @@ async function fetchSettingsView() {
       toast(`Theme changed to ${label}`, 'ok');
     });
   });
+
+  $('btn-open-doctor-from-settings')?.addEventListener('click', () => switchView('doctor'));
+  $('btn-tune-parallax-1080p')?.addEventListener('click', async () => {
+    const r = await fetch('/api/hardware/tune-1080p', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) return toast(d.error || 'Tune failed', 'err');
+    toast(`Applied 1080p / 6 GB VRAM Parallax Safe Tune (${d.changed} params updated)!`, 'ok');
+    fetchSettingsView();
+  });
+
+  $('concurrency-pills').querySelectorAll('[data-conc]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const n = parseInt(btn.dataset.conc, 10);
+      await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ downloadConcurrency: n }),
+      });
+      toast(`Parallel downloads set to ${n}x concurrent threads`, 'ok');
+      fetchSettingsView();
+    });
+  });
+
+  $('sw-auto-backup').addEventListener('click', async () => {
+    const next = !autoBackupSaves;
+    await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoBackupSaves: next }),
+    });
+    toast(next ? 'Auto-backup before profile switch enabled' : 'Auto-backup disabled', 'ok');
+    fetchSettingsView();
+  });
+
+  $('sw-isolate-saves').addEventListener('click', async () => {
+    const next = !isolateSaves;
+    await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isolateSaves: next }),
+    });
+    toast(next ? 'Per-profile save isolation enabled!' : 'Per-profile save isolation disabled', 'ok');
+    fetchSettingsView();
+  });
+
+  $('btn-settings-backup-now').addEventListener('click', async () => {
+    const r = await fetch('/api/saves/backup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Manual Backup' }),
+    });
+    const d = await r.json();
+    if (!r.ok) return toast(d.error || 'Backup failed', 'err');
+    toast(d.backedUp ? `Backed up ${d.backedUp} KSP save${d.backedUp === 1 ? '' : 's'}!` : 'No custom KSP saves found yet', 'ok');
+    fetchSettingsView();
+  });
+  $('btn-settings-manage-backups').addEventListener('click', openSaveBackupsModal);
+
+  const saveLaunchArgsPatch = async patch => {
+    await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ launchArgs: patch }),
+    });
+    toast('Updated KSP launch options!', 'ok');
+    fetchSettingsView();
+  };
+  $('sw-borderless').addEventListener('click', () => saveLaunchArgsPatch({ borderless: !launchArgs.borderless }));
+  $('sw-d3d11').addEventListener('click', () => saveLaunchArgsPatch({ forceD3d11: !launchArgs.forceD3d11 }));
+  $('btn-save-launch-args').addEventListener('click', () => saveLaunchArgsPatch({ customArgs: $('settings-custom-args').value }));
 
   $('btn-check-app-update').addEventListener('click', () => checkAppUpdateAndPrompt(true));
 
@@ -1745,7 +2097,16 @@ async function openInstallProfilePicker(mods) {
 }
 
 async function runCkanAction(type, mods = [], opts = {}) {
-  if (uiState.busy) return toast('Another CKAN task is already running', 'err');
+  if (uiState.busy) return toast('Another Orbit task is already running', 'err');
+
+  // Hardware / VRAM Guard: warn before installing 4K/8K texture packs on <= 6 GB VRAM GPUs
+  if (type === 'install' && mods.length && !opts.skipVramGuard) {
+    const hw = uiState.hardware;
+    const heavy = mods.filter(id => /(4k|8k|8192|16k)/i.test(id));
+    if (hw?.vramGB > 0 && hw.vramGB <= 6.5 && heavy.length) {
+      return showVramGuardModal(mods, heavy, hw, opts);
+    }
+  }
 
   // Show Install-to-Profile picker first when installing
   if (type === 'install' && mods.length && !opts.skipProfilePicker) {
@@ -1803,13 +2164,23 @@ async function runCkanAction(type, mods = [], opts = {}) {
 
 function attachJobStream(jobId, title, onSuccess = null) {
   uiState.busy = true;
+  uiState.activeJobId = jobId;
+  uiState.activeQueue = [];
   const bar = $('activity-bar');
   const log = $('activity-log');
   const spinner = $('activity-spinner');
   const closeBtn = $('activity-close');
+  const cancelBtn = $('activity-cancel');
+  const queueBtn = $('activity-queue-btn');
 
   bar.classList.remove('hidden');
   closeBtn.classList.add('hidden');
+  cancelBtn.classList.remove('hidden');
+  cancelBtn.disabled = false;
+  cancelBtn.textContent = 'Cancel';
+  queueBtn.classList.add('hidden');
+  $('btn-open-queue').classList.add('hidden');
+  $('queue-drawer-cancel').classList.remove('hidden');
   spinner.className = 'spinner';
   $('activity-title').textContent = title;
   $('activity-pct').textContent = 'Starting...';
@@ -1847,6 +2218,17 @@ function attachJobStream(jobId, title, onSuccess = null) {
   }, 250);
 
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
+  es.addEventListener('queue', e => {
+    const { items = [] } = JSON.parse(e.data);
+    uiState.activeQueue = items;
+    if (items.length) {
+      queueBtn.classList.remove('hidden');
+      queueBtn.textContent = `Queue (${items.length})`;
+      $('btn-open-queue').classList.remove('hidden');
+      $('top-queue-count').textContent = String(items.length);
+      renderQueueDrawer(title);
+    }
+  });
   es.addEventListener('log', e => {
     const line = JSON.parse(e.data).line;
     log.textContent += line + '\n';
@@ -1867,10 +2249,10 @@ function attachJobStream(jobId, title, onSuccess = null) {
   es.addEventListener('progress', e => {
     const d = JSON.parse(e.data);
     realPct = Math.max(realPct, d.progress || 0);
-    if (d.speedBps) dlSpeedBps = d.speedBps;
+    if (d.speedBps !== undefined) dlSpeedBps = d.speedBps;
     if (d.etaSec !== undefined) dlEtaSec = d.etaSec;
-    if (d.downloadedBytes) dlDownloaded = d.downloadedBytes;
-    if (d.totalBytes) dlTotal = d.totalBytes;
+    if (d.downloadedBytes !== undefined) dlDownloaded = d.downloadedBytes;
+    if (d.totalBytes !== undefined) dlTotal = d.totalBytes;
     renderActivityStats();
   });
   es.addEventListener('done', async e => {
@@ -1880,13 +2262,20 @@ function attachJobStream(jobId, title, onSuccess = null) {
     const totalSec = (Date.now() - startMs) / 1000;
     const totalStr = fmtDuration(totalSec, true);
     uiState.busy = false;
+    uiState.activeJobId = null;
     closeBtn.classList.remove('hidden');
+    cancelBtn.classList.add('hidden');
+    $('queue-drawer-cancel').classList.add('hidden');
     $('activity-title').textContent = title;
     if (status === 'done') {
       spinner.className = 'spinner done';
       $('activity-pct').textContent = `Done in ${totalStr}`;
       $('progress-fill').style.width = '100%';
       toast(`${title} — done in ${totalStr}!`, 'ok');
+    } else if (status === 'cancelled') {
+      spinner.className = 'spinner error';
+      $('activity-pct').textContent = `Cancelled`;
+      toast(`Cancelled: ${title}`, 'ok');
     } else {
       spinner.className = 'spinner error';
       $('activity-pct').textContent = `Exit ${exitCode}`;
@@ -1895,12 +2284,650 @@ function attachJobStream(jobId, title, onSuccess = null) {
       toast(`${title} stopped`, 'err');
       showErrorModal(title, log.textContent);
     }
+    renderQueueDrawer(title);
+    // Auto-clear finished / cancelled download queue so completed mods never pile up
+    if (status === 'done' || status === 'cancelled') {
+      setTimeout(() => {
+        if (!uiState.busy) {
+          uiState.activeQueue = [];
+          $('btn-open-queue').classList.add('hidden');
+          $('activity-queue-btn').classList.add('hidden');
+          $('top-queue-count').textContent = '0';
+          renderQueueDrawer();
+          if ($('queue-drawer').classList.contains('open')) closeQueueDrawer();
+        }
+      }, 2200);
+    }
     await fetchStatus();
     if (uiState.view === 'dashboard') await loadDashboard(); else await fetchMods();
     if (uiState.openDetailId) openModDetail(uiState.openDetailId);
     if (status === 'done' && typeof onSuccess === 'function') onSuccess();
   });
-  es.onerror = () => { clearInterval(ticker); es.close(); uiState.busy = false; closeBtn.classList.remove('hidden'); };
+  es.onerror = () => { clearInterval(ticker); es.close(); uiState.busy = false; uiState.activeJobId = null; closeBtn.classList.remove('hidden'); cancelBtn.classList.add('hidden'); };
+}
+
+// ---------- Toggle Enable/Disable, Bulk Mode, VRAM Guard, Queue Drawer ----------
+
+async function toggleSingleMod(modId, enabled) {
+  const r = await fetch(`/api/mods/${encodeURIComponent(modId)}/toggle`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  const d = await r.json();
+  if (!r.ok) return toast(d.error || 'Could not toggle mod', 'err');
+  toast(enabled ? `Enabled ${modId} (${d.movedCount} files restored)` : `Paused ${modId} without deleting`, 'ok');
+  await fetchStatus();
+  if (uiState.view === 'dashboard') await loadDashboard(); else await fetchMods();
+  if (uiState.openDetailId === modId) openModDetail(modId);
+}
+
+function renderBulkBar() {
+  const bar = $('bulk-bar');
+  const count = uiState.bulkSelected.size;
+  if (!uiState.bulkMode || count === 0) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  $('bulk-count').textContent = `${count} mod${count === 1 ? '' : 's'} selected`;
+  const actions = $('bulk-actions');
+  const ids = [...uiState.bulkSelected];
+
+  if (uiState.view === 'installed') {
+    actions.innerHTML = `
+      <button class="btn secondary sm" id="bulk-pause">⏸ Disable</button>
+      <button class="btn secondary sm" id="bulk-resume">▶ Enable</button>
+      <button class="btn danger sm" id="bulk-remove">Remove (${count})</button>
+    `;
+    $('bulk-pause').addEventListener('click', async () => {
+      const r = await fetch('/api/mods/bulk-toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mods: ids, enabled: false }),
+      });
+      const d = await r.json();
+      if (!r.ok) return toast(d.error || 'Failed', 'err');
+      toast(`Disabled ${d.count} mod${d.count === 1 ? '' : 's'}`, 'ok');
+      uiState.bulkSelected.clear();
+      await fetchStatus();
+      await fetchMods();
+    });
+    $('bulk-resume').addEventListener('click', async () => {
+      const r = await fetch('/api/mods/bulk-toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mods: ids, enabled: true }),
+      });
+      const d = await r.json();
+      if (!r.ok) return toast(d.error || 'Failed', 'err');
+      toast(`Enabled ${d.count} mod${d.count === 1 ? '' : 's'}`, 'ok');
+      uiState.bulkSelected.clear();
+      await fetchStatus();
+      await fetchMods();
+    });
+    $('bulk-remove').addEventListener('click', () => {
+      uiState.bulkMode = false;
+      uiState.bulkSelected.clear();
+      renderBulkBar();
+      runCkanAction('remove', ids);
+    });
+  } else {
+    actions.innerHTML = `
+      <button class="btn primary sm" id="bulk-install">Install / Add to Profile (${count})</button>
+    `;
+    $('bulk-install').addEventListener('click', () => {
+      uiState.bulkMode = false;
+      uiState.bulkSelected.clear();
+      renderBulkBar();
+      runCkanAction('install', ids);
+    });
+  }
+}
+
+function showVramGuardModal(allMods, heavyMods, hw, opts) {
+  $('modal-icon').textContent = '⚠';
+  $('modal-title').textContent = 'VRAM Guard Warning';
+  $('modal-sub').textContent = `Detected ${hw.gpuName} (${hw.vramGB} GB VRAM)`;
+  $('modal-body').innerHTML = `
+    <div class="conflict-item" style="border-color:rgba(251,191,36,0.5)">
+      <div><strong>High-VRAM 4K/8K pack detected:</strong> ${esc(heavyMods.join(', '))}</div>
+      <div class="conflict-reason">On a ${hw.vramGB} GB VRAM GPU, 4K/8K texture packs often trigger <code>GPU readback error</code> freezes in KSP. A 2K texture pack gives virtually identical visuals at 1080p with rock-solid FPS!</div>
+    </div>
+    <div class="modal-note">You can cancel and pick the 2K version instead, or proceed anyway if you want to test it.</div>
+  `;
+  $('modal-footer').innerHTML = `
+    <button class="btn secondary" id="modal-cancel">Cancel (Safer)</button>
+    <button class="btn amber" id="modal-vram-proceed">Install Anyway</button>
+  `;
+  $('modal-cancel').addEventListener('click', closeModal);
+  $('modal-vram-proceed').addEventListener('click', () => {
+    closeModal();
+    runCkanAction('install', allMods, { ...opts, skipVramGuard: true });
+  });
+  $('modal-backdrop').classList.remove('hidden');
+}
+
+function openQueueDrawer() {
+  renderQueueDrawer();
+  requestAnimationFrame(() => {
+    $('queue-backdrop').classList.add('open');
+    $('queue-drawer').classList.add('open');
+  });
+}
+
+function closeQueueDrawer() {
+  $('queue-backdrop').classList.remove('open');
+  $('queue-drawer').classList.remove('open');
+}
+
+function renderQueueDrawer(title = '') {
+  const items = uiState.activeQueue || [];
+  const doneCount = items.filter(i => i.status === 'done').length;
+  const sub = $('queue-drawer-sub');
+  if (sub) {
+    sub.textContent = items.length
+      ? `${doneCount}/${items.length} completed${title ? ` · ${title}` : ''}`
+      : 'No active downloads';
+  }
+  const body = $('queue-drawer-body');
+  if (!body) return;
+  if (!items.length) {
+    body.innerHTML = `<div class="empty-state"><h3>Queue is empty</h3><p>Start installing a mod or modpack to track parallel downloads here.</p></div>`;
+    return;
+  }
+
+  const pillMap = {
+    queued: ['dep', 'Queued'],
+    downloading: ['update', 'Downloading'],
+    downloaded: ['installed', 'Ready'],
+    cached: ['installed', 'Cached'],
+    extracting: ['official', 'Extracting'],
+    done: ['installed', '✓ Done'],
+    error: ['incompat', 'Failed'],
+    cancelled: ['incompat', 'Cancelled'],
+  };
+
+  body.innerHTML = items.map(it => {
+    const [cls, label] = pillMap[it.status] || ['dep', it.status];
+    const barCls = it.status === 'done' || it.status === 'cached' ? 'done' : (it.status === 'error' || it.status === 'cancelled' ? 'error' : '');
+    const rightMeta = it.status === 'downloading' && it.speedBps
+      ? `${fmtSpeed(it.speedBps)}${it.etaSec ? ` · ~${fmtDuration(it.etaSec)}` : ''}`
+      : `${it.pct}%`;
+    return `
+      <div class="queue-item">
+        <div class="queue-item-head">
+          <div class="queue-item-name" title="${esc(it.name)}">${esc(it.name)}</div>
+          <span class="pill ${cls}">${label}</span>
+        </div>
+        <div class="queue-bar"><div class="queue-bar-fill ${barCls}" style="width:${it.pct}%"></div></div>
+        <div class="queue-item-meta">
+          <span>${it.totalBytes ? `${fmtBytes(it.downloadedBytes)} / ${fmtBytes(it.totalBytes)}` : esc(it.version || '')}</span>
+          <span>${rightMeta}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function cancelActiveJob() {
+  if (!uiState.activeJobId) return;
+  const btn = $('activity-cancel');
+  if (btn) { btn.disabled = true; btn.textContent = 'Cancelling...'; }
+  try {
+    await fetch(`/api/jobs/${encodeURIComponent(uiState.activeJobId)}/cancel`, { method: 'POST' });
+  } catch {}
+}
+
+// ---------- Crash & Freeze Doctor View ----------
+
+async function fetchCrashDoctorView() {
+  uiState.page = 1;
+  uiState.pages = 1;
+  renderPagination();
+  updateHeaderBar();
+
+  const container = $('mod-container');
+  container.className = 'doctor-wrap';
+  container.innerHTML = `<div class="empty-state"><h3>Scanning KSP logs &amp; configs...</h3><p>Checking KSP.log, Player.log, settings.cfg, Parallax tuning, and mod dependencies.</p></div>`;
+
+  try {
+    const r = await fetch('/api/crash-doctor');
+    const d = await r.json();
+    if (!r.ok) {
+      container.innerHTML = `<div class="empty-state"><h3>Could not run diagnostics</h3><p>${esc(d.error || 'Unknown error')}</p></div>`;
+      return;
+    }
+
+    const hw = d.hardware || {};
+    const statusLabel = d.status === 'healthy'
+      ? 'Flight Systems Nominal'
+      : d.status === 'warning'
+        ? 'Potential Stability Issues Found'
+        : 'Critical Crash Triggers Detected';
+
+    const maxExc = d.topExceptions?.[0]?.count || 1;
+
+    container.innerHTML = `
+      <div class="doctor-hero">
+        <div class="health-ring ${esc(d.status)}">${d.score}</div>
+        <div style="flex:1;min-width:220px;">
+          <h2 style="font-size:19px;font-weight:750;">${statusLabel}</h2>
+          <p style="font-size:13px;color:var(--text-muted);margin-top:4px;">
+            ${d.issues.length ? `Found ${d.issues.length} issue${d.issues.length === 1 ? '' : 's'} across your KSP settings, shaders, and crash logs.` : 'Zero conflicts, MSAA bugs, or GPU readback crashes found in your setup!'}
+          </p>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-family:var(--mono);font-size:11.5px;color:var(--text-dim);">
+            <span>GPU: ${esc(hw.gpuName || 'Unknown')} (${hw.vramGB ? `${hw.vramGB} GB VRAM` : `${hw.totalRamGB || '?'} GB RAM`})</span>
+            <span>KSP.log: ${d.logs.kspLogExists ? `${fmtBytes(d.logs.kspLogSize)} (${fmtDate(d.logs.kspLogMtime)})` : 'Not found'}</span>
+            <span>Player.log: ${d.logs.playerLogExists ? `${fmtBytes(d.logs.playerLogSize)}` : 'Not found'}</span>
+          </div>
+        </div>
+        ${d.parallax?.installed && !d.parallax?.tuned ? `<button class="btn primary sm" id="doc-quick-tune">⚡ 1-Click 1080p Safe Parallax Tune</button>` : ''}
+      </div>
+
+      <section class="settings-card">
+        <h2>Diagnostic Findings (${d.issues.length})</h2>
+        ${d.issues.length ? d.issues.map(iss => `
+          <div class="doctor-issue ${esc(iss.severity)}">
+            <div>
+              <div class="doctor-issue-title">${iss.severity === 'critical' ? '🔴 ' : '🟡 '}${esc(iss.title)}</div>
+              <div class="doctor-issue-detail">${esc(iss.detail)}</div>
+            </div>
+            ${iss.fixId ? `<button class="btn primary sm" data-doc-fix="${esc(iss.fixId)}">⚡ ${esc(iss.fixLabel || 'Apply 1-Click Fix')}</button>` : ''}
+          </div>
+        `).join('') : `<div class="modal-note">✓ Everything looks clean! Hardware MSAA, Terrain Shaders, VRAM budget, and dependencies all passed.</div>`}
+      </section>
+
+      ${d.topExceptions?.length ? `
+        <section class="settings-card">
+          <h2>Top Exception Sources in Recent Logs</h2>
+          <p class="settings-sub">If KSP is stuttering or crashing, try temporarily disabling the top offending mod in Mods Library (⏸) without uninstalling it.</p>
+          <div class="exc-bars">
+            ${d.topExceptions.map(e => `
+              <div class="exc-row">
+                <span class="exc-name" title="${esc(e.source)}">${esc(e.source)}</span>
+                <div class="exc-track"><div class="exc-fill" style="width:${Math.max(8, Math.round((e.count / maxExc) * 100))}%"></div></div>
+                <span class="exc-count">${e.count}x</span>
+              </div>
+            `).join('')}
+          </div>
+        </section>
+      ` : ''}
+
+      <section class="settings-card">
+        <h2>Recent Error &amp; Exception Lines (${d.recentErrors?.length || 0})</h2>
+        ${d.recentErrors?.length
+          ? `<pre class="file-preview-code" style="max-height:300px;">${esc(d.recentErrors.join('\n'))}</pre>`
+          : `<div class="modal-note">No [ERR] or [EXC] entries found in the tail of your KSP logs.</div>`
+        }
+      </section>
+    `;
+
+    $('doc-quick-tune')?.addEventListener('click', async () => {
+      const res = await fetch('/api/crash-doctor/fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fixId: 'tune-parallax-1080p' }),
+      });
+      const out = await res.json();
+      if (!res.ok) return toast(out.error || 'Fix failed', 'err');
+      toast(out.message, 'ok');
+      fetchCrashDoctorView();
+    });
+
+    container.querySelectorAll('[data-doc-fix]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const res = await fetch('/api/crash-doctor/fix', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fixId: btn.dataset.docFix }),
+        });
+        const out = await res.json();
+        if (!res.ok) return toast(out.error || 'Fix failed', 'err');
+        toast(out.message, 'ok');
+        fetchCrashDoctorView();
+      });
+    });
+  } catch (e) {
+    container.innerHTML = `<div class="empty-state"><h3>Scan failed</h3><p>${esc(e.message)}</p></div>`;
+  }
+}
+
+// ---------- Discord Share Codes & Save Backups Modals ----------
+
+async function openShareCodeModal(profile) {
+  let includeConfigs = true;
+  let lastResult = null;
+
+  const refreshCode = async () => {
+    const r = await fetch(`/api/profiles/${encodeURIComponent(profile.id)}/share-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ includeConfigs }),
+    });
+    const d = await r.json();
+    if (!r.ok) return toast(d.error || 'Failed to generate code', 'err');
+    lastResult = d;
+
+    $('modal-icon').textContent = '⚡';
+    $('modal-title').textContent = `Share "${profile.name}"`;
+    $('modal-sub').textContent = 'Paste this code in Discord — friends get your exact verified mod list in one click!';
+    $('modal-body').innerHTML = `
+      <div class="setting-row">
+        <div>
+          <div class="setting-row-title">Include Custom Parallax .cfg Tweaks</div>
+          <div class="setting-row-desc">${d.configCount ? `Bundling ${d.configCount} tuned config file${d.configCount === 1 ? '' : 's'} (e.g. 1080p Parallax settings)` : 'No custom Parallax config detected'}</div>
+        </div>
+        <button type="button" class="switch-btn ${includeConfigs ? 'on' : ''}" id="sw-share-cfg"></button>
+      </div>
+      <div class="form-field">
+        <label>Orbit Share Code (${d.modCount} verified mods · ${d.code.length} chars)</label>
+        <textarea class="share-code-box" id="share-code-out" readonly>${esc(d.code)}</textarea>
+      </div>
+    `;
+    $('modal-footer').innerHTML = `
+      <button class="btn secondary" id="modal-dl-pack">⬇ Save .orbitpack</button>
+      <button class="btn secondary" id="modal-cancel">Close</button>
+      <button class="btn primary" id="modal-copy-code">📋 Copy for Discord</button>
+    `;
+
+    $('sw-share-cfg').addEventListener('click', () => { includeConfigs = !includeConfigs; refreshCode(); });
+    $('modal-cancel').addEventListener('click', closeModal);
+    $('modal-copy-code').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(lastResult.code);
+        toast('Copied Share Code — drop it in Discord!', 'ok');
+      } catch {
+        $('share-code-out').select();
+        document.execCommand('copy');
+        toast('Copied Share Code!', 'ok');
+      }
+    });
+    $('modal-dl-pack').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(lastResult.manifest, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${profile.id}.orbitpack`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast(`Saved ${profile.id}.orbitpack`, 'ok');
+    });
+  };
+
+  await refreshCode();
+  $('modal-backdrop').classList.remove('hidden');
+}
+
+function openImportShareCodeModal() {
+  let preview = null;
+  let applyConfigs = true;
+
+  const render = () => {
+    $('modal-icon').textContent = '📥';
+    $('modal-title').textContent = 'Import Friend\'s Share Code';
+    $('modal-sub').textContent = 'Paste an ORBIT1:... code from Discord to import their exact verified modpack.';
+    $('modal-body').innerHTML = `
+      <div class="form-field">
+        <label for="import-code-in">Paste ORBIT1:... Share Code</label>
+        <textarea class="share-code-box" id="import-code-in" placeholder="ORBIT1:eJy..." style="min-height:70px;"></textarea>
+      </div>
+      <div id="import-code-preview">
+        ${preview ? `
+          <div class="conflict-item" style="border-color:rgba(52,211,153,0.45)">
+            <div><strong>${esc(preview.name)}</strong> · ${preview.mods.length} verified mods (${fmtBytes(preview.totalSize)})</div>
+            <div class="conflict-reason">${esc(preview.description || 'Verified CKAN-meta modpack')}</div>
+            <div class="card-tags" style="margin-top:8px;">
+              ${preview.modPreviews.slice(0, 10).map(m => `<span class="mini-tag">${esc(m.name)}</span>`).join('')}
+              ${preview.modPreviews.length > 10 ? `<span class="mini-tag">+${preview.modPreviews.length - 10} more</span>` : ''}
+            </div>
+          </div>
+          ${preview.configs.length ? `
+            <div class="setting-row">
+              <div>
+                <div class="setting-row-title">Apply ${preview.configs.length} Bundled .cfg Tweak${preview.configs.length === 1 ? '' : 's'}</div>
+                <div class="setting-row-desc">${esc(preview.configs.map(c => c.path).join(', '))}</div>
+              </div>
+              <button type="button" class="switch-btn ${applyConfigs ? 'on' : ''}" id="sw-apply-imp-cfg"></button>
+            </div>
+          ` : ''}
+        ` : `<div class="modal-note">100% Safe: Every mod ID is verified against the official CKAN-meta catalog before installing.</div>`}
+      </div>
+    `;
+    $('modal-footer').innerHTML = `
+      <button class="btn secondary" id="modal-cancel">Cancel</button>
+      ${preview
+        ? `<button class="btn secondary" id="modal-imp-save">Save to Profiles</button>
+           <button class="btn primary" id="modal-imp-switch">Import &amp; Switch Now</button>`
+        : `<button class="btn primary" id="modal-imp-preview">Inspect Code</button>`
+      }
+    `;
+
+    const input = $('import-code-in');
+    if (preview && preview._raw) input.value = preview._raw;
+
+    const doPreview = async () => {
+      const code = input.value.trim();
+      if (!code) return toast('Paste an ORBIT1:... share code first', 'err');
+      const r = await fetch('/api/profiles/import-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, previewOnly: true }),
+      });
+      const d = await r.json();
+      if (!r.ok) return toast(d.error || 'Invalid share code', 'err');
+      preview = { ...d.preview, _raw: code };
+      render();
+    };
+
+    const doImport = async switchNow => {
+      const code = preview?._raw || input.value.trim();
+      closeModal();
+      const r = await fetch('/api/profiles/import-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, applyConfigs }),
+      });
+      const d = await r.json();
+      if (!r.ok) return toast(d.error || 'Import failed', 'err');
+      toast(`Imported "${d.profile.name}"${d.appliedConfigs ? ` (+${d.appliedConfigs} config tweak)` : ''}!`, 'ok');
+      await fetchStatus();
+      if (uiState.view === 'profiles') await fetchProfiles();
+      if (switchNow && d.profile) activateProfile(d.profile);
+    };
+
+    $('modal-cancel').addEventListener('click', closeModal);
+    $('modal-imp-preview')?.addEventListener('click', doPreview);
+    $('sw-apply-imp-cfg')?.addEventListener('click', () => { applyConfigs = !applyConfigs; render(); });
+    $('modal-imp-save')?.addEventListener('click', () => doImport(false));
+    $('modal-imp-switch')?.addEventListener('click', () => doImport(true));
+    input.addEventListener('paste', () => setTimeout(doPreview, 40));
+  };
+
+  render();
+  $('modal-backdrop').classList.remove('hidden');
+  $('import-code-in')?.focus();
+}
+
+async function openSaveBackupsModal() {
+  const r = await fetch('/api/saves');
+  const data = await r.json();
+  const saves = data.saves || [];
+  const backups = data.backups || [];
+
+  $('modal-icon').textContent = '🛡';
+  $('modal-title').textContent = 'KSP Save-Game Protection';
+  $('modal-sub').textContent = `${saves.length} active KSP save${saves.length === 1 ? '' : 's'} · ${backups.length} Orbit backup${backups.length === 1 ? '' : 's'}`;
+  $('modal-body').innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <div class="rel-section"><h4>Current KSP Saves</h4></div>
+      ${saves.length ? saves.map(s => `
+        <div class="backup-item">
+          <div>
+            <div style="font-weight:650;font-size:13px;">${esc(s.name)}</div>
+            <div style="font-family:var(--mono);font-size:11px;color:var(--text-dim);">${s.shipCount} craft · ${fmtBytes(s.size)} · ${fmtDate(s.mtime)}</div>
+          </div>
+          <span class="pill installed">Active</span>
+        </div>
+      `).join('') : `<div class="modal-note">No career or sandbox saves found in KSP/saves yet.</div>`}
+
+      <div class="rel-section" style="margin-top:6px;"><h4>Orbit Save Backups (Newest 12 Kept)</h4></div>
+      ${backups.length ? backups.map(b => `
+        <div class="backup-item">
+          <div>
+            <div style="font-weight:650;font-size:13px;">${esc(b.reason)}</div>
+            <div style="font-family:var(--mono);font-size:11px;color:var(--text-dim);">${fmtDate(b.createdAt)} · ${b.saveNames.join(', ') || 'Empty'} (${fmtBytes(b.size)})</div>
+          </div>
+          <button class="btn secondary sm" data-restore-backup="${esc(b.id)}">Restore</button>
+        </div>
+      `).join('') : `<div class="modal-note">No backups yet — click "Backup Saves Now" or switch profiles with Auto-Backup on!</div>`}
+    </div>
+  `;
+  $('modal-footer').innerHTML = `
+    <button class="btn secondary" id="modal-backup-now">🛡 Backup Saves Now</button>
+    <button class="btn primary" id="modal-cancel">Close</button>
+  `;
+
+  $('modal-cancel').addEventListener('click', closeModal);
+  $('modal-backup-now').addEventListener('click', async () => {
+    const res = await fetch('/api/saves/backup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Manual Backup' }),
+    });
+    const d = await res.json();
+    if (!res.ok) return toast(d.error || 'Backup failed', 'err');
+    toast(d.backedUp ? `Backed up ${d.backedUp} save${d.backedUp === 1 ? '' : 's'}!` : 'No saves to back up', 'ok');
+    openSaveBackupsModal();
+  });
+  $('modal-body').querySelectorAll('[data-restore-backup]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const res = await fetch('/api/saves/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backupId: btn.dataset.restoreBackup }),
+      });
+      const d = await res.json();
+      if (!res.ok) return toast(d.error || 'Restore failed', 'err');
+      toast(`Restored ${d.restored} KSP save${d.restored === 1 ? '' : 's'} (current saves safely backed up first)!`, 'ok');
+      openSaveBackupsModal();
+    });
+  });
+  $('modal-backdrop').classList.remove('hidden');
+}
+
+// ---------- Command Palette (Ctrl+K) ----------
+
+let cmdActiveIdx = 0;
+let cmdItems = [];
+let cmdFetchTimer = null;
+
+function openCommandPalette() {
+  $('cmd-backdrop').classList.remove('hidden');
+  const inp = $('cmd-input');
+  inp.value = '';
+  inp.focus();
+  cmdActiveIdx = 0;
+  updateCommandPalette('');
+}
+
+function closeCommandPalette() {
+  $('cmd-backdrop').classList.add('hidden');
+}
+
+function renderCommandPaletteList() {
+  const box = $('cmd-results');
+  if (!cmdItems.length) {
+    box.innerHTML = `<div class="empty-state" style="padding:28px;"><h3>No matches</h3><p>Try searching a mod name, profile, or command like "Launch" or "Crash".</p></div>`;
+    return;
+  }
+  let html = '';
+  let lastGroup = '';
+  cmdItems.forEach((it, idx) => {
+    if (it.group !== lastGroup) {
+      lastGroup = it.group;
+      html += `<div class="cmd-group-label">${esc(it.group)}</div>`;
+    }
+    html += `
+      <button type="button" class="cmd-item ${idx === cmdActiveIdx ? 'active' : ''}" data-cmd-idx="${idx}">
+        <div class="cmd-item-left">
+          <span class="cmd-item-icon">${it.icon}</span>
+          <div style="min-width:0;">
+            <div class="cmd-item-title">${esc(it.title)}</div>
+            ${it.sub ? `<div class="cmd-item-sub">${esc(it.sub)}</div>` : ''}
+          </div>
+        </div>
+        ${it.meta ? `<span class="cmd-item-meta">${esc(it.meta)}</span>` : ''}
+      </button>
+    `;
+  });
+  box.innerHTML = html;
+  box.querySelectorAll('[data-cmd-idx]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const item = cmdItems[parseInt(btn.dataset.cmdIdx, 10)];
+      if (item) { closeCommandPalette(); item.run(); }
+    });
+  });
+  box.querySelector('.cmd-item.active')?.scrollIntoView({ block: 'nearest' });
+}
+
+async function updateCommandPalette(rawQuery) {
+  const q = rawQuery.trim().toLowerCase();
+  const staticCommands = [
+    { group: 'Quick Actions', icon: '🚀', title: 'Launch Kerbal Space Program', sub: 'Start KSP with your configured launch flags', meta: 'Action', run: () => $('btn-launch').click() },
+    { group: 'Quick Actions', icon: '🩺', title: 'Diagnose Last Crash / Freeze', sub: 'Scan KSP.log, Player.log, MSAA & VRAM health', meta: 'Doctor', run: () => switchView('doctor') },
+    { group: 'Quick Actions', icon: '🛡', title: 'Backup / Restore KSP Saves', sub: 'Protect your career & craft files', meta: 'Saves', run: () => openSaveBackupsModal() },
+    { group: 'Quick Actions', icon: '⚡', title: 'Import Friend\'s Share Code', sub: 'Paste ORBIT1:... code from Discord', meta: 'Share', run: () => openImportShareCodeModal() },
+    { group: 'Quick Actions', icon: '⬇', title: 'Open Download Queue Drawer', sub: 'View live parallel download progress', meta: 'Queue', run: () => openQueueDrawer() },
+    { group: 'Quick Actions', icon: '↻', title: 'Sync Mod Catalog from GitHub', sub: 'Refresh 3,900+ CKAN-meta mods', meta: 'Sync', run: () => runCkanAction('update') },
+    { group: 'Quick Actions', icon: '⬆', title: 'Check for Orbit App Updates', sub: 'Scan GitHub Releases', meta: 'Update', run: () => checkAppUpdateAndPrompt(true) },
+    { group: 'Navigation', icon: '🏠', title: 'Dashboard', sub: 'Overview & launchpad', meta: 'View', run: () => switchView('dashboard') },
+    { group: 'Navigation', icon: '📚', title: 'Mods Library', sub: 'Manage installed, paused & pinned mods', meta: 'View', run: () => switchView('installed') },
+    { group: 'Navigation', icon: '🔍', title: 'Mods Store', sub: 'Browse & install KSP mods', meta: 'View', run: () => switchView('browse') },
+    { group: 'Navigation', icon: '🗂', title: 'Profiles', sub: 'Switch or share modpack profiles', meta: 'View', run: () => switchView('profiles') },
+    { group: 'Navigation', icon: '📦', title: 'Modpacks Hub', sub: 'Official & community curated presets', meta: 'View', run: () => switchView('modpacks') },
+    { group: 'Navigation', icon: '📁', title: 'GameData Folder Explorer', sub: 'Browse and preview .cfg files', meta: 'View', run: () => switchView('files') },
+    { group: 'Navigation', icon: '⚙', title: 'Launcher Settings', sub: 'Themes, VRAM guard, saves & launch flags', meta: 'View', run: () => switchView('settings') },
+  ];
+
+  // Add cached profiles
+  const profCmds = (uiState.profilesCache || []).map(p => ({
+    group: 'Profiles',
+    icon: p.diff?.isExactMatch ? '🟢' : '⇄',
+    title: p.name,
+    sub: `${p.explicitCount ?? (p.mods || []).length} mods · ${fmtBytes(p.totalSize)}`,
+    meta: p.diff?.isExactMatch ? 'Active' : 'Switch',
+    run: () => p.diff?.isExactMatch ? toast(`"${p.name}" is already active!`, 'ok') : openSwitchProfileModal(p),
+  }));
+
+  const matchFn = it => !q || `${it.title} ${it.sub} ${it.group}`.toLowerCase().includes(q);
+  cmdItems = [...staticCommands, ...profCmds].filter(matchFn).slice(0, q ? 8 : 12);
+  cmdActiveIdx = 0;
+  renderCommandPaletteList();
+
+  // Live mod search when user types >= 2 characters
+  clearTimeout(cmdFetchTimer);
+  if (q.length >= 2) {
+    cmdFetchTimer = setTimeout(async () => {
+      try {
+        const r = await fetch(`/api/mods?view=browse&compatible=0&q=${encodeURIComponent(q)}&limit=7`);
+        const d = await r.json();
+        const modCmds = (d.items || []).map(m => ({
+          group: 'Mods Catalog',
+          icon: m.installed ? '✓' : '🧩',
+          title: m.name,
+          sub: `by ${m.author} · ${m.abstract || ''}`,
+          meta: m.installed ? 'Installed' : `↓ ${fmtNum(m.downloads)}`,
+          run: () => openModDetail(m.id),
+        }));
+        if ($('cmd-input').value.trim().toLowerCase() === q) {
+          cmdItems = [...staticCommands.filter(matchFn).slice(0, 4), ...profCmds.filter(matchFn).slice(0, 3), ...modCmds];
+          cmdActiveIdx = 0;
+          renderCommandPaletteList();
+        }
+      } catch {}
+    }, 90);
+  }
 }
 
 let latestAppUpdateInfo = null;
@@ -2110,16 +3137,73 @@ function init() {
   });
 
   window.addEventListener('keydown', e => {
-    if ((e.key === '/' || (e.ctrlKey && e.key.toLowerCase() === 'k')) && document.activeElement !== searchInput) {
+    if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if ($('cmd-backdrop').classList.contains('hidden')) openCommandPalette();
+      else closeCommandPalette();
+      return;
+    }
+    if (!$('cmd-backdrop').classList.contains('hidden')) {
+      if (e.key === 'Escape') { e.preventDefault(); closeCommandPalette(); }
+      else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (cmdItems.length) { cmdActiveIdx = (cmdActiveIdx + 1) % cmdItems.length; renderCommandPaletteList(); }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (cmdItems.length) { cmdActiveIdx = (cmdActiveIdx - 1 + cmdItems.length) % cmdItems.length; renderCommandPaletteList(); }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const item = cmdItems[cmdActiveIdx];
+        if (item) { closeCommandPalette(); item.run(); }
+      }
+      return;
+    }
+    if (e.key === '/' && document.activeElement !== searchInput && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
       if (uiState.view === 'dashboard') switchView('browse');
       e.preventDefault();
       searchInput.focus();
     } else if (e.key === 'Escape') {
-      if (!$('modal-backdrop').classList.contains('hidden')) closeModal();
+      if ($('queue-drawer').classList.contains('open')) closeQueueDrawer();
+      else if (!$('modal-backdrop').classList.contains('hidden')) closeModal();
       else if (uiState.openDetailId) closeDetail();
       else if (document.activeElement === searchInput) searchInput.blur();
     }
   });
+
+  // Command Palette wiring
+  $('btn-cmd-palette').addEventListener('click', openCommandPalette);
+  $('cmd-backdrop').addEventListener('click', e => { if (e.target === $('cmd-backdrop')) closeCommandPalette(); });
+  $('cmd-input').addEventListener('input', e => updateCommandPalette(e.target.value));
+
+  // Download Queue Drawer & Cancel wiring
+  $('btn-open-queue').addEventListener('click', openQueueDrawer);
+  $('activity-queue-btn').addEventListener('click', e => { e.stopPropagation(); openQueueDrawer(); });
+  $('activity-cancel').addEventListener('click', e => { e.stopPropagation(); cancelActiveJob(); });
+  $('queue-drawer-close').addEventListener('click', closeQueueDrawer);
+  $('queue-drawer-done').addEventListener('click', closeQueueDrawer);
+  $('queue-backdrop').addEventListener('click', closeQueueDrawer);
+  $('queue-drawer-cancel').addEventListener('click', cancelActiveJob);
+
+  // Bulk Select Mode wiring
+  $('btn-bulk-mode').addEventListener('click', () => {
+    uiState.bulkMode = !uiState.bulkMode;
+    uiState.bulkSelected.clear();
+    renderBulkBar();
+    fetchMods();
+  });
+  $('bulk-select-page').addEventListener('click', () => {
+    for (const m of uiState.currentItems) uiState.bulkSelected.add(m.id);
+    fetchMods();
+  });
+  $('bulk-clear').addEventListener('click', () => {
+    uiState.bulkSelected.clear();
+    fetchMods();
+  });
+
+  // Crash Doctor, Share Code & Save Backups buttons
+  $('btn-rescan-doctor').addEventListener('click', fetchCrashDoctorView);
+  $('btn-import-code').addEventListener('click', openImportShareCodeModal);
+  $('btn-save-backups').addEventListener('click', openSaveBackupsModal);
 
   // Controls
   $('toggle-compat').addEventListener('change', e => { uiState.compatible = e.target.checked; uiState.page = 1; fetchMods(); });
@@ -2176,10 +3260,24 @@ function init() {
     e.target.value = '';
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
+      const text = await file.text();
+      if (text.trim().startsWith('ORBIT1:') || file.name.toLowerCase().endsWith('.orbitpack')) {
+        const r = await fetch('/api/profiles/import-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: text, applyConfigs: true }),
+        });
+        const d = await r.json();
+        if (!r.ok) return toast(d.error || 'Invalid .orbitpack file', 'err');
+        toast(`Imported "${d.profile.name}" (${d.profile.mods.length} mods)!`, 'ok');
+        await fetchStatus();
+        if (uiState.view === 'profiles') await fetchProfiles();
+        return;
+      }
+      const parsed = JSON.parse(text);
       const mods = Array.isArray(parsed.depends) ? parsed.depends.map(d => d.name).filter(Boolean) : (Array.isArray(parsed.mods) ? parsed.mods : []);
       openCreateProfileModal('import', { name: parsed.name || file.name.replace(/\.(ckan|json)$/i, ''), description: parsed.abstract || parsed.description || '', mods });
-    } catch { toast('Invalid .ckan or JSON profile file', 'err'); }
+    } catch { toast('Invalid .ckan, .orbitpack, or JSON profile file', 'err'); }
   });
 
   $('btn-launch').addEventListener('click', async () => {
@@ -2207,7 +3305,7 @@ function init() {
 
   // Activity bar
   $('activity-toggle').addEventListener('click', e => {
-    if (e.target.closest('#activity-close')) return;
+    if (e.target.closest('#activity-close') || e.target.closest('#activity-cancel') || e.target.closest('#activity-queue-btn')) return;
     const hidden = $('activity-log').classList.toggle('hidden');
     $('activity-expand-label').textContent = hidden ? 'Show Log ▲' : 'Hide Log ▼';
   });
@@ -2216,6 +3314,11 @@ function init() {
   // Top update pill
   $('btn-app-update').addEventListener('click', () => {
     if (latestAppUpdateInfo) openAppUpdateModal(latestAppUpdateInfo);
+  });
+
+  // Prevent dragging images anywhere in the app
+  document.addEventListener('dragstart', e => {
+    if (e.target && e.target.tagName === 'IMG') e.preventDefault();
   });
 
   // Global cursor-tracking spotlight sheen + 3D perspective tilt on cards
