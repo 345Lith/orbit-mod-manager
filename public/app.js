@@ -101,6 +101,9 @@ async function fetchStatus() {
   const res = await fetch('/api/status');
   const s = await res.json();
 
+  if (s.appVersion) {
+    $('app-version-label').textContent = `KSP Mod Manager v${s.appVersion}`;
+  }
   $('status-instance').textContent = s.kspRunning
     ? `KSP ${s.kspVersion} Running`
     : `KSP ${s.kspVersion} Connected`;
@@ -1073,6 +1076,15 @@ async function fetchSettingsView() {
 
   container.innerHTML = `
     <section class="settings-card">
+      <h2>Orbit App Updates</h2>
+      <p class="settings-sub">Check GitHub Releases for newer versions of Orbit and update in one click.</p>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div class="meta-val" id="settings-app-ver">Installed: ${esc($('app-version-label').textContent)}</div>
+        <button class="btn primary sm" id="btn-check-app-update">Check for Orbit Updates</button>
+      </div>
+    </section>
+
+    <section class="settings-card">
       <h2>KSP Installation Folder</h2>
       <p class="settings-sub">Orbit auto-detects Steam &amp; GOG installs, or you can enter a custom Kerbal Space Program path.</p>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -1128,6 +1140,8 @@ async function fetchSettingsView() {
       </div>
     </section>
   `;
+
+  $('btn-check-app-update').addEventListener('click', () => checkAppUpdateAndPrompt(true));
 
   $('btn-autodetect-ksp').addEventListener('click', async () => {
     const r = await fetch('/api/settings', {
@@ -1513,6 +1527,58 @@ function attachJobStream(jobId, title, onSuccess = null) {
   es.onerror = () => { clearInterval(ticker); es.close(); uiState.busy = false; closeBtn.classList.remove('hidden'); };
 }
 
+let latestAppUpdateInfo = null;
+
+async function checkAppUpdateAndPrompt(manual = false) {
+  try {
+    const r = await fetch(`/api/app-update${manual ? '?force=1' : ''}`);
+    const info = await r.json();
+    latestAppUpdateInfo = info;
+    const btn = $('btn-app-update');
+    if (info.hasUpdate) {
+      btn.innerHTML = `<span>⬆ Update to v${esc(info.latestVersion)}</span>`;
+      btn.classList.remove('hidden');
+      if (manual) openAppUpdateModal(info);
+    } else {
+      btn.classList.add('hidden');
+      if (manual) {
+        toast(`Orbit v${info.currentVersion} is up to date!`, 'ok');
+      }
+    }
+  } catch {
+    if (manual) toast('Could not reach GitHub Releases', 'err');
+  }
+}
+
+function openAppUpdateModal(info) {
+  if (!info) return;
+  $('modal-icon').textContent = '⬆';
+  $('modal-title').textContent = `Orbit v${info.latestVersion} Available`;
+  $('modal-sub').textContent = `You're on v${info.currentVersion}. Download and install the latest release directly from GitHub.`;
+  $('modal-body').innerHTML = `
+    <div class="conflict-item" style="border-color:rgba(52,211,153,0.4)">
+      <div><strong>${esc(info.assetName || `Orbit-Setup-${info.latestVersion}.exe`)}</strong> (${fmtBytes(info.assetSize)})</div>
+      <div class="conflict-reason" style="white-space:pre-wrap;margin-top:6px;">${esc((info.releaseNotes || 'Bug fixes and improvements.').slice(0, 600))}</div>
+    </div>
+    <div class="modal-note">
+      Orbit will download the official installer from GitHub, launch it automatically, and close this window so it updates cleanly in place.
+    </div>
+  `;
+  $('modal-footer').innerHTML = `
+    <button class="btn secondary" id="modal-cancel">Later</button>
+    <button class="btn primary" id="modal-do-update">⬇ Download &amp; Update Now</button>
+  `;
+  $('modal-cancel').addEventListener('click', closeModal);
+  $('modal-do-update').addEventListener('click', async () => {
+    closeModal();
+    const r = await fetch('/api/app-update/install', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) return toast(d.error || 'Update failed', 'err');
+    attachJobStream(d.jobId, d.title);
+  });
+  $('modal-backdrop').classList.remove('hidden');
+}
+
 // ---------- Event Wiring ----------
 
 function init() {
@@ -1675,9 +1741,15 @@ function init() {
   });
   $('activity-close').addEventListener('click', () => $('activity-bar').classList.add('hidden'));
 
-  // Boot into Dashboard + Auto-sync catalog on every launch!
+  // Top update pill
+  $('btn-app-update').addEventListener('click', () => {
+    if (latestAppUpdateInfo) openAppUpdateModal(latestAppUpdateInfo);
+  });
+
+  // Boot into Dashboard + Auto-sync catalog + check Orbit GitHub releases on every launch!
   fetchStatus().then(s => {
     switchView('dashboard');
+    setTimeout(() => checkAppUpdateAndPrompt(false), 2500);
     if (!s.totalCount) {
       // Brand-new PC / empty catalog: visible first-time sync
       runCkanAction('update');

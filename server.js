@@ -4,6 +4,46 @@ const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
 const engine = require('./orbit-engine');
+const pkg = require('./package.json');
+
+const APP_VERSION = pkg.version || '2.0.0';
+const GITHUB_REPO = '345Lith/orbit-mod-manager';
+
+function compareSemver(a, b) {
+  const pa = String(a || '0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b || '0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+let cachedAppUpdate = null;
+async function checkOrbitAppUpdate(force = false) {
+  if (!force && cachedAppUpdate && Date.now() - cachedAppUpdate.checkedAt < 10 * 60 * 1000) {
+    return cachedAppUpdate;
+  }
+  const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+    headers: { 'User-Agent': `Orbit-Mod-Manager/${APP_VERSION}`, Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
+  const rel = await res.json();
+  const latestVersion = String(rel.tag_name || '').replace(/^v/i, '');
+  const installer = (rel.assets || []).find(a => /\.exe$/i.test(a.name) && /setup/i.test(a.name))
+    || (rel.assets || []).find(a => /\.exe$/i.test(a.name));
+  cachedAppUpdate = {
+    checkedAt: Date.now(),
+    currentVersion: APP_VERSION,
+    latestVersion,
+    hasUpdate: Boolean(latestVersion && compareSemver(latestVersion, APP_VERSION) > 0),
+    releaseUrl: rel.html_url || `https://github.com/${GITHUB_REPO}/releases`,
+    releaseNotes: rel.body || '',
+    downloadUrl: installer ? installer.browser_download_url : null,
+    assetName: installer ? installer.name : null,
+    assetSize: installer ? installer.size : 0,
+  };
+  return cachedAppUpdate;
+}
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3847;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -723,6 +763,7 @@ const server = http.createServer(async (req, res) => {
     const profiles = readAllProfiles();
     const matched = profiles.find(p => computeProfileDiff(p).isExactMatch);
     return sendJson(res, 200, {
+      appVersion: APP_VERSION,
       instanceName: state.instanceName,
       kspPath: state.kspPath,
       kspVersion: state.kspVersion,
@@ -884,6 +925,63 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { conflicts });
     } catch (e) {
       return sendJson(res, 400, { error: e.message });
+    }
+  }
+
+  // API: Check & Install Orbit App Updates from GitHub Releases
+  if (req.method === 'GET' && pathname === '/api/app-update') {
+    try {
+      const force = urlObj.searchParams.get('force') === '1';
+      const info = await checkOrbitAppUpdate(force);
+      return sendJson(res, 200, info);
+    } catch (e) {
+      return sendJson(res, 200, {
+        currentVersion: APP_VERSION,
+        hasUpdate: false,
+        error: e.message,
+      });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/app-update/install') {
+    try {
+      const info = await checkOrbitAppUpdate(true);
+      if (!info.downloadUrl) {
+        return sendJson(res, 404, { error: 'No Windows installer found in latest GitHub release.' });
+      }
+      const job = startOrbitJob(`Updating Orbit to v${info.latestVersion}`, async ({ onLog, onProgress }) => {
+        onLog(`Downloading ${info.assetName} from GitHub Releases...`);
+        const resDl = await fetch(info.downloadUrl, {
+          headers: { 'User-Agent': `Orbit-Mod-Manager/${APP_VERSION}` },
+          redirect: 'follow',
+        });
+        if (!resDl.ok) throw new Error(`Download failed (HTTP ${resDl.status})`);
+        const total = parseInt(resDl.headers.get('content-length') || '0', 10) || info.assetSize || 0;
+        const destPath = path.join(os.tmpdir(), info.assetName || `Orbit-Setup-${info.latestVersion}.exe`);
+        const out = fs.createWriteStream(destPath);
+        const reader = resDl.body.getReader();
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          out.write(Buffer.from(value));
+          received += value.length;
+          if (total > 0) onProgress(Math.min(95, Math.round((received / total) * 95)));
+        }
+        await new Promise((resolve, reject) => {
+          out.on('finish', resolve);
+          out.on('error', reject);
+          out.end();
+        });
+        onLog(`Downloaded installer to ${destPath}. Launching Orbit Setup...`);
+        onProgress(100);
+        spawn(destPath, [], { detached: true, stdio: 'ignore' }).unref();
+        // Close current Orbit window cleanly after a brief beat so the installer can overwrite cleanly
+        setTimeout(() => { process.exit(0); }, 1200);
+      });
+      return sendJson(res, 200, { jobId: job.id, title: job.title });
+    } catch (e) {
+      return sendJson(res, 500, { error: e.message });
     }
   }
 

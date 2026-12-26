@@ -177,6 +177,20 @@ html, body {
   transform: translateY(-1px);
 }
 
+.update-app-pill {
+  background: rgba(52, 211, 153, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+  font-weight: 700;
+  box-shadow: 0 0 14px rgba(52, 211, 153, 0.25);
+  animation: fadeSlide 0.18s ease;
+}
+.update-app-pill:hover {
+  background: rgba(52, 211, 153, 0.28);
+  color: #fff;
+  transform: translateY(-1px);
+}
+
 .launch-count {
   font-family: var(--mono);
   font-size: 11px;
