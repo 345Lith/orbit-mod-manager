@@ -1694,7 +1694,7 @@ function init() {
 
   // Actions
   $('btn-refresh').addEventListener('click', () => runCkanAction('update'));
-  $('status-check-updates').addEventListener('click', () => runCkanAction('update'));
+  $('status-check-updates').addEventListener('click', () => checkAppUpdateAndPrompt(true));
   $('btn-upgrade-all').addEventListener('click', () => runCkanAction('upgrade-all'));
   $('btn-save-profile').addEventListener('click', () => openCreateProfileModal('current'));
   $('btn-clean-slate').addEventListener('click', () => openCreateProfileModal('empty'));
