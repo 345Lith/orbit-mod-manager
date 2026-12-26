@@ -1184,31 +1184,40 @@ const server = http.createServer(async (req, res) => {
         });
         onLog(`Downloaded update (${(received / (1024 * 1024)).toFixed(1)} MB). Closing Orbit, applying update silently, and relaunching...`);
         onProgress(100);
-        // Write a clean helper script to %TEMP% so there are zero quoting issues,
-        // wait until all Orbit processes exit (unlocking files), run NSIS silently into the exact install folder, then relaunch!
+        // Launch a fully detached hidden updater via WScript -> .bat so it survives Electron exiting
+        // and works with zero PowerShell ExecutionPolicy or quoting issues.
         const currentExe = process.execPath;
         const installDir = path.dirname(currentExe);
-        const scriptPath = path.join(os.tmpdir(), 'orbit-updater.ps1');
-        const psLines = [
-          'Start-Sleep -Milliseconds 800',
-          'Get-Process -Name "Orbit" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
-          'Start-Sleep -Seconds 1',
-          `$installer = '${destPath.replace(/'/g, "''")}'`,
-          `$installDir = '${installDir.replace(/'/g, "''")}'`,
-          `$exe = '${currentExe.replace(/'/g, "''")}'`,
-          'Start-Process -FilePath $installer -ArgumentList ("/S /D=" + $installDir) -Wait',
-          'Start-Sleep -Milliseconds 600',
-          'if (Test-Path $exe) { Start-Process -FilePath $exe }',
-          'Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue',
-          'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue',
+        const batPath = path.join(os.tmpdir(), 'orbit-updater.bat');
+        const vbsPath = path.join(os.tmpdir(), 'orbit-updater.vbs');
+        const logPath = path.join(os.tmpdir(), 'orbit-update.log');
+        const batLines = [
+          '@echo off',
+          `echo [%DATE% %TIME%] Starting Orbit silent update > "${logPath}"`,
+          'ping 127.0.0.1 -n 2 >nul',
+          'taskkill /F /IM Orbit.exe >> "' + logPath + '" 2>&1',
+          'ping 127.0.0.1 -n 2 >nul',
+          `echo [%DATE% %TIME%] Running silent installer >> "${logPath}"`,
+          `"${destPath}" /S /D=${installDir}`,
+          `echo [%DATE% %TIME%] Installer exit code: %ERRORLEVEL% >> "${logPath}"`,
+          'ping 127.0.0.1 -n 2 >nul',
+          `if exist "${currentExe}" start "" "${currentExe}"`,
+          `del /f /q "${destPath}" >nul 2>&1`,
+          `del /f /q "${vbsPath}" >nul 2>&1`,
+          'del /f /q "%~f0" >nul 2>&1',
         ];
-        fs.writeFileSync(scriptPath, psLines.join('\r\n'), 'utf8');
-        spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath], {
+        fs.writeFileSync(batPath, batLines.join('\r\n'), 'utf8');
+        fs.writeFileSync(
+          vbsPath,
+          `Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run """${batPath}""", 0, False\r\n`,
+          'utf8'
+        );
+        spawn('wscript.exe', [vbsPath], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
         }).unref();
-        setTimeout(() => { process.exit(0); }, 400);
+        setTimeout(() => { process.exit(0); }, 500);
       });
       return sendJson(res, 200, { jobId: job.id, title: job.title });
     } catch (e) {
