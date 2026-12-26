@@ -1,6 +1,6 @@
 {
   "name": "orbit-mod-manager",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Orbit — Standalone Modern Mod Manager for Kerbal Space Program",
   "main": "electron-main.js",
   "author": "Orbit",
@@ -35,12 +35,13 @@
       ]
     },
     "nsis": {
-      "oneClick": true,
+      "oneClick": false,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": false,
+      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Orbit",
+      "runAfterFinish": true,
       "artifactName": "Orbit-Setup-${version}.exe"
     }
   },
