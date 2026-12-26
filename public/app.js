@@ -21,6 +21,9 @@ const uiState = {
   shelfMods: [],
   profilesCache: [],
   filePath: '',
+  modpacksCache: [],
+  modpackFilter: 'all',
+  modpacksRepo: '345Lith/orbit-mod-manager',
 };
 
 const $ = id => document.getElementById(id);
@@ -239,6 +242,7 @@ let modsAbort = null;
 
 async function fetchMods() {
   if (uiState.view === 'profiles') return fetchProfiles();
+  if (uiState.view === 'modpacks') return fetchModpacksView(false);
   if (uiState.view === 'files') return fetchFiles(uiState.filePath);
   if (uiState.view === 'settings') return fetchSettingsView();
   if (uiState.view === 'dashboard') return loadDashboard();
@@ -278,25 +282,31 @@ function updateHeaderBar() {
     browse: 'Mods Store',
     updates: 'Available Updates',
     profiles: 'Modpack Profiles',
+    modpacks: 'Modpacks Hub',
     files: 'GameData Explorer',
     settings: 'Launcher Settings',
   };
   $('view-title').textContent = titles[uiState.view] || 'Mods';
   $('result-count').textContent = uiState.view === 'profiles'
     ? `${uiState.total} saved profile${uiState.total === 1 ? '' : 's'}`
-    : uiState.view === 'files'
-      ? `${uiState.total} item${uiState.total === 1 ? '' : 's'}`
-      : uiState.view === 'settings'
-        ? 'Performance & storage preferences'
-        : `${uiState.total.toLocaleString()} mod${uiState.total === 1 ? '' : 's'}`;
+    : uiState.view === 'modpacks'
+      ? `${uiState.total} verified modpack${uiState.total === 1 ? '' : 's'}`
+      : uiState.view === 'files'
+        ? `${uiState.total} item${uiState.total === 1 ? '' : 's'}`
+        : uiState.view === 'settings'
+          ? 'Performance & storage preferences'
+          : `${uiState.total.toLocaleString()} mod${uiState.total === 1 ? '' : 's'}`;
 
   const isProfiles = uiState.view === 'profiles';
+  const isModpacks = uiState.view === 'modpacks';
   const isFiles = uiState.view === 'files';
   const isSettings = uiState.view === 'settings';
   $('toggle-compat-wrap').style.display = uiState.view === 'browse' ? 'inline-flex' : 'none';
   $('toggle-auto-wrap').style.display = uiState.view === 'installed' ? 'inline-flex' : 'none';
-  $('sort-select').style.display = (isProfiles || isFiles || isSettings) ? 'none' : '';
-  document.querySelector('.segmented').style.display = (isProfiles || isFiles || isSettings) ? 'none' : 'inline-flex';
+  $('sort-select').style.display = (isProfiles || isModpacks || isFiles || isSettings) ? 'none' : '';
+  document.querySelector('.segmented').style.display = (isProfiles || isModpacks || isFiles || isSettings) ? 'none' : 'inline-flex';
+  $('btn-submit-modpack').classList.toggle('hidden', !isModpacks);
+  $('btn-refresh-modpacks').classList.toggle('hidden', !isModpacks);
   $('btn-open-explorer').classList.toggle('hidden', !isFiles);
   $('btn-save-profile').classList.toggle('hidden', !isProfiles);
   $('btn-clean-slate').classList.toggle('hidden', !isProfiles);
@@ -1060,6 +1070,215 @@ async function activateProfile(profile) {
   }
 }
 
+// ---------- Modpacks Hub (Pre-Made & Community Presets) ----------
+
+async function fetchModpacksView(force = false) {
+  const res = await fetch(`/api/modpacks${force ? '?force=1' : ''}`);
+  const data = await res.json();
+  uiState.modpacksCache = data.packs || [];
+  if (data.repo) uiState.modpacksRepo = data.repo;
+  renderModpacksView();
+}
+
+function renderModpacksView() {
+  let packs = uiState.modpacksCache;
+  if (uiState.modpackFilter === 'official') packs = packs.filter(p => p.official);
+  else if (uiState.modpackFilter === 'community') packs = packs.filter(p => !p.official);
+  else if (uiState.modpackFilter !== 'all') {
+    packs = packs.filter(p => p.category.toLowerCase() === uiState.modpackFilter);
+  }
+  if (uiState.q.trim()) {
+    const q = uiState.q.trim().toLowerCase();
+    packs = packs.filter(p =>
+      `${p.name} ${p.author} ${p.description} ${p.category} ${(p.tags || []).join(' ')}`.toLowerCase().includes(q)
+    );
+  }
+
+  uiState.total = packs.length;
+  uiState.page = 1;
+  uiState.pages = 1;
+  renderPagination();
+  updateHeaderBar();
+
+  const filters = [
+    ['all', 'All Modpacks'],
+    ['official', '★ Official'],
+    ['community', 'Community'],
+    ['visuals', 'Visuals'],
+    ['gameplay', 'Gameplay'],
+    ['parts & sci-fi', 'Parts & Sci-Fi'],
+  ];
+
+  const container = $('mod-container');
+  container.className = '';
+  container.innerHTML = `
+    <div class="modpack-filter-bar" id="modpack-filters">
+      ${filters.map(([key, label]) => `
+        <button class="modpack-filter-pill ${uiState.modpackFilter === key ? 'active' : ''}" data-mp-filter="${esc(key)}">${label}</button>
+      `).join('')}
+    </div>
+    <div class="profiles-grid" id="modpacks-grid">
+      ${packs.length ? packs.map(p => `
+        <article class="profile-card" style="--prof-color:${esc(p.color)}">
+          <div class="profile-head">
+            <div>
+              <div class="profile-title">${esc(p.name)}</div>
+              <div class="card-author">by ${esc(p.author)} · ${esc(p.category)}</div>
+            </div>
+            <div class="status-pills">
+              ${p.official ? `<span class="pill official">★ Official</span>` : `<span class="pill dep">Community</span>`}
+              <span class="pill safe" title="Only downloads verified official CKAN-meta mods with SHA-256 checks">✓ Verified</span>
+            </div>
+          </div>
+          <div class="profile-desc">${esc(p.description)}</div>
+          <div class="profile-stats">
+            <span>${p.modCount} mods</span>
+            <span>${fmtBytes(p.totalSize)}</span>
+          </div>
+          <div class="profile-mods-preview">
+            ${p.modPreviews.slice(0, 8).map(m => `<button class="mini-tag" style="cursor:pointer" data-mp-mod="${esc(m.id)}">${esc(m.name)}</button>`).join('')}
+            ${p.modPreviews.length > 8 ? `<span class="mini-tag">+${p.modPreviews.length - 8} more</span>` : ''}
+          </div>
+          <div class="profile-actions">
+            <button class="btn primary sm" data-mp-install="${esc(p.id)}" ${uiState.busy ? 'disabled' : ''}>Install Modpack</button>
+            <button class="btn secondary sm" data-mp-save="${esc(p.id)}">Save to Profiles</button>
+            ${p.sourceUrl ? `<a class="btn ghost sm" style="margin-left:auto" href="${esc(p.sourceUrl)}" target="_blank" rel="noreferrer">GitHub ↗</a>` : ''}
+          </div>
+        </article>
+      `).join('') : `<div class="empty-state"><h3>No modpacks found</h3><p>Try a different filter or submit your own preset!</p></div>`}
+    </div>
+  `;
+
+  container.querySelectorAll('[data-mp-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      uiState.modpackFilter = btn.dataset.mpFilter;
+      renderModpacksView();
+    });
+  });
+
+  container.querySelectorAll('[data-mp-mod]').forEach(btn => {
+    btn.addEventListener('click', () => openModDetail(btn.dataset.mpMod));
+  });
+
+  container.querySelectorAll('[data-mp-save]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const r = await fetch('/api/modpacks/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ packId: btn.dataset.mpSave, saveOnly: true }),
+      });
+      const d = await r.json();
+      if (!r.ok) return toast(d.error || 'Failed to save modpack', 'err');
+      toast(`Saved "${d.profile.name}" to your Profiles!`, 'ok');
+      await fetchStatus();
+    });
+  });
+
+  container.querySelectorAll('[data-mp-install]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const pack = uiState.modpacksCache.find(x => x.id === btn.dataset.mpInstall);
+      if (!pack) return;
+      $('modal-icon').textContent = '📦';
+      $('modal-title').textContent = `Install "${pack.name}"?`;
+      $('modal-sub').textContent = `${pack.modCount} verified mods (${fmtBytes(pack.totalSize)}) · Saved automatically as a Profile.`;
+      $('modal-body').innerHTML = `
+        <div class="modal-note">
+          <strong>100% Verified Safe:</strong> Orbit only downloads official mods from the verified CKAN-meta catalog with SHA-256 checks — never arbitrary files. Your current setup is safe if you saved it as a Profile first!
+        </div>
+      `;
+      $('modal-footer').innerHTML = `
+        <button class="btn secondary" id="modal-cancel">Cancel</button>
+        <button class="btn primary" id="modal-go-mp">Install Modpack</button>
+      `;
+      $('modal-cancel').addEventListener('click', closeModal);
+      $('modal-go-mp').addEventListener('click', async () => {
+        closeModal();
+        const r = await fetch('/api/modpacks/install', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ packId: pack.id, saveOnly: false }),
+        });
+        const d = await r.json();
+        if (!r.ok) return toast(d.error || 'Install failed', 'err');
+        if (d.alreadyActive) return toast(`"${pack.name}" is already installed & saved to Profiles!`, 'ok');
+        attachJobStream(d.jobId, d.title);
+      });
+      $('modal-backdrop').classList.remove('hidden');
+    });
+  });
+}
+
+async function openSubmitModpackModal() {
+  const res = await fetch('/api/profiles');
+  const { profiles = [] } = await res.json();
+  const validProfs = profiles.filter(p => (p.mods || []).length > 0);
+  if (!validProfs.length) {
+    return toast('Save a Profile with at least 1 mod first before submitting!', 'err');
+  }
+
+  let selectedId = validProfs[0].id;
+  $('modal-icon').textContent = '🚀';
+  $('modal-title').textContent = 'Submit Your Modpack to Orbit';
+  $('modal-sub').textContent = 'Share your preset with the community — only verified CKAN mod IDs are included.';
+  $('modal-body').innerHTML = `
+    <div class="form-field">
+      <label for="sub-prof-sel">Choose Profile to Share</label>
+      <select class="form-input" id="sub-prof-sel">
+        ${validProfs.map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${p.mods.length} mods)</option>`).join('')}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="sub-cat-sel">Category</label>
+      <select class="form-input" id="sub-cat-sel">
+        <option value="Visuals">Visuals</option>
+        <option value="Gameplay">Gameplay</option>
+        <option value="Parts & Sci-Fi">Parts &amp; Sci-Fi</option>
+        <option value="Community">Community</option>
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="sub-desc-in">Short Description</label>
+      <input class="form-input" id="sub-desc-in" type="text" value="${esc(validProfs[0].description || '')}" placeholder="Tell people what makes this modpack awesome..." />
+    </div>
+    <div class="modal-note">
+      Clicking <strong>Submit on GitHub</strong> opens a pre-filled submission on <code>${esc(uiState.modpacksRepo)}</code> containing only safe CKAN mod IDs. Once approved (labeled <code>modpack-approved</code>), it automatically appears in every Orbit user's Modpacks Hub!
+    </div>
+  `;
+  $('modal-footer').innerHTML = `
+    <button class="btn secondary" id="modal-cancel">Cancel</button>
+    <button class="btn primary" id="modal-submit-gh">Submit on GitHub ↗</button>
+  `;
+
+  $('sub-prof-sel').addEventListener('change', e => {
+    selectedId = e.target.value;
+    const p = validProfs.find(x => x.id === selectedId);
+    if (p) $('sub-desc-in').value = p.description || '';
+  });
+  $('modal-cancel').addEventListener('click', closeModal);
+  $('modal-submit-gh').addEventListener('click', () => {
+    const p = validProfs.find(x => x.id === selectedId) || validProfs[0];
+    const manifest = {
+      name: p.name,
+      category: $('sub-cat-sel').value,
+      color: p.color || '#9db4ff',
+      description: $('sub-desc-in').value.trim() || p.description || 'Community KSP modpack',
+      tags: ['community'],
+      mods: p.mods,
+    };
+    const title = encodeURIComponent(`[Modpack] ${manifest.name}`);
+    const body = encodeURIComponent(
+      `### Orbit Community Modpack Submission\n\n` +
+      `All mod IDs below are verified CKAN identifiers (no binaries or external files).\n\n` +
+      '```json\n' + JSON.stringify(manifest, null, 2) + '\n```\n'
+    );
+    const url = `https://github.com/${uiState.modpacksRepo}/issues/new?labels=modpack-submission&title=${title}&body=${body}`;
+    window.open(url, '_blank');
+    closeModal();
+    toast('Opened GitHub submission page!', 'ok');
+  });
+  $('modal-backdrop').classList.remove('hidden');
+}
+
 // ---------- Settings View ----------
 
 async function fetchSettingsView() {
@@ -1695,6 +1914,8 @@ function init() {
   // Actions
   $('btn-refresh').addEventListener('click', () => runCkanAction('update'));
   $('status-check-updates').addEventListener('click', () => checkAppUpdateAndPrompt(true));
+  $('btn-submit-modpack').addEventListener('click', openSubmitModpackModal);
+  $('btn-refresh-modpacks').addEventListener('click', () => fetchModpacksView(true));
   $('btn-upgrade-all').addEventListener('click', () => runCkanAction('upgrade-all'));
   $('btn-save-profile').addEventListener('click', () => openCreateProfileModal('current'));
   $('btn-clean-slate').addEventListener('click', () => openCreateProfileModal('empty'));

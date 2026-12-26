@@ -1159,6 +1159,36 @@ html, body {
 .prof-pick-name { font-weight: 650; font-size: 13.5px; }
 .prof-pick-meta { font-size: 11.5px; color: var(--text-dim); font-family: var(--mono); }
 
+.pill.official { background: rgba(157, 180, 255, 0.2); color: #c7d6ff; border: 1px solid rgba(157, 180, 255, 0.4); }
+.pill.safe { background: rgba(52, 211, 153, 0.12); color: var(--green); font-size: 10.5px; }
+
+.modpack-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.modpack-filter-pill {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.modpack-filter-pill:hover { border-color: var(--border-strong); color: var(--text); }
+.modpack-filter-pill.active {
+  background: var(--accent-pill-bg);
+  border-color: var(--accent-pill-bg);
+  color: var(--accent-pill-text);
+}
+
 /* ---------- Settings View ---------- */
 .settings-wrap {
   max-width: 860px;

@@ -8,6 +8,110 @@ const pkg = require('./package.json');
 
 const APP_VERSION = pkg.version || '2.0.0';
 const GITHUB_REPO = '345Lith/orbit-mod-manager';
+const MODPACKS_LOCAL_FILE = path.join(__dirname, 'modpacks.json');
+const MODPACKS_REMOTE_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/modpacks.json`;
+const COMMUNITY_ISSUES_URL = `https://api.github.com/repos/${GITHUB_REPO}/issues?labels=modpack-approved&state=open&per_page=50`;
+
+let modpacksCache = { fetchedAt: 0, packs: [] };
+
+function sanitizePackMods(rawMods) {
+  if (!Array.isArray(rawMods)) return [];
+  const valid = [];
+  const seen = new Set();
+  for (const id of rawMods) {
+    if (typeof id !== 'string') continue;
+    const clean = id.trim();
+    if (!clean || seen.has(clean)) continue;
+    // Security: ONLY allow mod identifiers that exist in the verified CKAN-meta catalog!
+    if (state.modsById.has(clean)) {
+      seen.add(clean);
+      valid.push(clean);
+    }
+  }
+  return valid;
+}
+
+function enrichModpack(pack) {
+  const validMods = sanitizePackMods(pack.mods);
+  let totalSize = 0;
+  const modPreviews = validMods.map(id => {
+    const m = state.modsById.get(id);
+    if (m) totalSize += (m.installSize || m.downloadSize || 0);
+    return { id, name: m ? m.name : id, installed: Boolean(m?.installed) };
+  });
+  return {
+    id: String(pack.id || slugifyProfile(pack.name)),
+    name: String(pack.name || 'Untitled Modpack').slice(0, 80),
+    author: String(pack.author || 'Community').slice(0, 40),
+    official: Boolean(pack.official),
+    category: String(pack.category || 'Community'),
+    color: /^#[0-9a-fA-F]{6}$/.test(pack.color || '') ? pack.color : '#7dd3fc',
+    description: String(pack.description || '').slice(0, 500),
+    tags: Array.isArray(pack.tags) ? pack.tags.slice(0, 5).map(String) : [],
+    mods: validMods,
+    modPreviews,
+    modCount: validMods.length,
+    totalSize,
+    sourceUrl: pack.sourceUrl || null,
+  };
+}
+
+async function fetchModpacksCatalog(force = false) {
+  if (!force && modpacksCache.packs.length && Date.now() - modpacksCache.fetchedAt < 5 * 60 * 1000) {
+    return modpacksCache.packs.map(enrichModpack);
+  }
+
+  let officialPacks = [];
+  // 1. Try live official modpacks.json from GitHub, fallback to bundled modpacks.json
+  try {
+    const r = await fetch(MODPACKS_REMOTE_URL, { headers: { 'User-Agent': `Orbit-Mod-Manager/${APP_VERSION}` } });
+    if (r.ok) officialPacks = await r.json();
+  } catch {}
+  if (!officialPacks.length) {
+    try {
+      if (fs.existsSync(MODPACKS_LOCAL_FILE)) {
+        officialPacks = JSON.parse(fs.readFileSync(MODPACKS_LOCAL_FILE, 'utf8'));
+      }
+    } catch {}
+  }
+
+  // 2. Fetch approved community modpacks from GitHub Issues labeled `modpack-approved`
+  const communityPacks = [];
+  try {
+    const r = await fetch(COMMUNITY_ISSUES_URL, {
+      headers: { 'User-Agent': `Orbit-Mod-Manager/${APP_VERSION}`, Accept: 'application/vnd.github+json' },
+    });
+    if (r.ok) {
+      const issues = await r.json();
+      for (const issue of (Array.isArray(issues) ? issues : [])) {
+        const body = String(issue.body || '');
+        const jsonMatch = body.match(/```json\s*([\s\S]*?)```/i);
+        if (!jsonMatch) continue;
+        try {
+          const parsed = JSON.parse(jsonMatch[1]);
+          if (parsed && parsed.name && Array.isArray(parsed.mods) && parsed.mods.length) {
+            communityPacks.push({
+              id: `community-${issue.number}`,
+              name: parsed.name,
+              author: issue.user?.login || parsed.author || 'Community',
+              official: false,
+              category: parsed.category || 'Community',
+              color: parsed.color || '#9db4ff',
+              description: parsed.description || '',
+              tags: parsed.tags || ['community'],
+              mods: parsed.mods,
+              sourceUrl: issue.html_url,
+            });
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  const combined = [...officialPacks, ...communityPacks];
+  modpacksCache = { fetchedAt: Date.now(), packs: combined };
+  return combined.map(enrichModpack).filter(p => p.modCount > 0);
+}
 
 function compareSemver(a, b) {
   const pa = String(a || '0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
@@ -1073,6 +1177,89 @@ const server = http.createServer(async (req, res) => {
     job.clients.add(res);
     req.on('close', () => job.clients.delete(res));
     return;
+  }
+
+  // API: Modpacks Hub (Official + Approved Community Modpacks — 100% verified CKAN IDs only!)
+  if (req.method === 'GET' && pathname === '/api/modpacks') {
+    try {
+      const force = urlObj.searchParams.get('force') === '1';
+      const packs = await fetchModpacksCatalog(force);
+      return sendJson(res, 200, { packs, repo: GITHUB_REPO });
+    } catch (e) {
+      return sendJson(res, 500, { error: e.message });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/modpacks/install') {
+    try {
+      const body = await readJsonBody(req);
+      const packId = String(body.packId || '');
+      const saveOnly = Boolean(body.saveOnly);
+      const packs = await fetchModpacksCatalog(false);
+      const pack = packs.find(p => p.id === packId);
+      if (!pack) return sendJson(res, 404, { error: 'Modpack not found' });
+
+      // Create/save a new Profile for this modpack
+      let id = slugifyProfile(pack.name);
+      ensureProfilesDir();
+      if (fs.existsSync(path.join(PROFILES_DIR, `${id}.json`))) {
+        id = `${id}-${Date.now().toString(36).slice(-4)}`;
+      }
+      const now = new Date().toISOString();
+      const allMods = pack.modPreviews.map(m => ({
+        id: m.id,
+        name: m.name,
+        version: state.modsById.get(m.id)?.version || '',
+        autoInstalled: false,
+      }));
+      const profile = {
+        id,
+        name: pack.name,
+        description: pack.description,
+        color: pack.color,
+        kspVersion: state.kspVersion,
+        createdAt: now,
+        updatedAt: now,
+        mods: pack.mods,
+        allMods,
+        modCount: allMods.length,
+        explicitCount: pack.mods.length,
+        totalSize: pack.totalSize,
+      };
+      saveProfileFile(profile);
+
+      if (saveOnly) {
+        return sendJson(res, 200, { savedOnly: true, profile });
+      }
+
+      // Immediately activate/install the new modpack profile!
+      const diff = computeProfileDiff(profile);
+      if (diff.isExactMatch) {
+        return sendJson(res, 200, { alreadyActive: true, profile });
+      }
+      const job = startOrbitJob(`Installing modpack "${pack.name}"`, async ({ onLog, onProgress }) => {
+        if (diff.toRemove.length) {
+          await engine.runNativeRemove(diff.toRemove, {
+            kspPath: state.kspPath,
+            modsById: state.modsById,
+            onLog,
+            onProgress: p => onProgress(Math.round(p * 0.3)),
+          });
+        }
+        if (diff.toInstall.length) {
+          await engine.runNativeInstall(diff.toInstall, {
+            kspPath: state.kspPath,
+            dataDir: DATA_DIR,
+            modsById: state.modsById,
+            onLog,
+            onProgress: p => onProgress(diff.toRemove.length ? 30 + Math.round(p * 0.7) : p),
+          });
+        }
+      });
+      return sendJson(res, 200, { jobId: job.id, title: job.title, profile });
+    } catch (e) {
+      return sendJson(res, 409, { error: e.message });
+    }
   }
 
   // API: Orbit Settings & Disk Space
