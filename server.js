@@ -973,11 +973,22 @@ const server = http.createServer(async (req, res) => {
           out.on('error', reject);
           out.end();
         });
-        onLog(`Downloaded installer to ${destPath}. Launching Orbit Setup...`);
+        onLog(`Downloaded update (${(received / (1024 * 1024)).toFixed(1)} MB). Applying silently & relaunching Orbit...`);
         onProgress(100);
-        spawn(destPath, [], { detached: true, stdio: 'ignore' }).unref();
-        // Close current Orbit window cleanly after a brief beat so the installer can overwrite cleanly
-        setTimeout(() => { process.exit(0); }, 1200);
+        // Run NSIS installer silently (/S) after Orbit exits, then automatically relaunch Orbit.exe!
+        const currentExe = process.execPath;
+        const psScript = [
+          'Start-Sleep -Milliseconds 800',
+          `$p = Start-Process -FilePath '${destPath.replace(/'/g, "''")}' -ArgumentList '/S' -PassThru -Wait`,
+          `if (Test-Path '${currentExe.replace(/'/g, "''")}') { Start-Process -FilePath '${currentExe.replace(/'/g, "''")}' }`,
+          `Remove-Item -LiteralPath '${destPath.replace(/'/g, "''")}' -Force -ErrorAction SilentlyContinue`,
+        ].join('; ');
+        spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        }).unref();
+        setTimeout(() => { process.exit(0); }, 600);
       });
       return sendJson(res, 200, { jobId: job.id, title: job.title });
     } catch (e) {

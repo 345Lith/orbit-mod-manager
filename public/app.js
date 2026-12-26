@@ -1561,7 +1561,7 @@ function openAppUpdateModal(info) {
       <div class="conflict-reason" style="white-space:pre-wrap;margin-top:6px;">${esc((info.releaseNotes || 'Bug fixes and improvements.').slice(0, 600))}</div>
     </div>
     <div class="modal-note">
-      Orbit will download the official installer from GitHub, launch it automatically, and close this window so it updates cleanly in place.
+      Orbit will download the update, apply it silently in the background (no installer wizard), and relaunch automatically!
     </div>
   `;
   $('modal-footer').innerHTML = `
